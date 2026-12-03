@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<title>Hayolo</title>
+<meta charset="UTF-8">
+<style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 24px; background: #121212; color: #f1f1f1; }
+    .container { max-width: 820px; margin: 0 auto; }
+    h1 { margin-top: 0; font-size: 22px; color: #e2b887; }
+    .card { background: #1e1e1e; padding: 18px; border-radius: 10px; margin-bottom: 20px; border: 1px solid #2d2d2d; }
+    .row { display: flex; gap: 10px; }
+    input { flex: 1; padding: 10px 12px; border-radius: 6px; border: 1px solid #3a3a3a; background: #262626; color: #fff; }
+    button { padding: 10px 18px; border: none; border-radius: 6px; background: #e2b887; color: #121212; font-weight: 600; cursor: pointer; }
+    button.del { background: #c0392b; color: #fff; padding: 6px 12px; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 12px; border-bottom: 1px solid #2d2d2d; }
+    th { color: #999; font-size: 13px; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<?radr
+class MenuApp {
+    private $db;
+
+    public function __construct($dbFile) {
+        $this->db = db_connect($dbFile);
+        db_exec($this->db, "CREATE TABLE IF NOT EXISTS menu (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nama TEXT NOT NULL,
+            harga INTEGER NOT NULL
+        )");
+    }
+
+    public function tambah($nama, $harga) {
+        if (trim($nama) != "" && $harga > 0) {
+            db_exec($this->db, "INSERT INTO menu (nama, harga) VALUES (?, ?)", [$nama, $harga]);
+        }
+    }
+
+    public function hapus($id) {
+        db_exec($this->db, "DELETE FROM menu WHERE id = ?", [$id]);
+    }
+
+    public function semua() {
+        return db_query($this->db, "SELECT * FROM menu ORDER BY id DESC");
+    }
+}
+
+$app = new MenuApp("katalog.db");
+
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
+    $aksi = $_POST["aksi"];
+    if ($aksi === "tambah") {
+        $app->tambah($_POST["nama"], $_POST["harga"]);
+    } elseif ($aksi === "hapus") {
+        $app->hapus($_POST["id"]);
+    }
+}
+
+$items = $app->semua();
+?>
+<div class="container">
+    <h1>Kyolo Kohi — POS & Katalog Desktop (Radr Native)</h1>
+
+    <div class="card">
+        <form method="POST" class="row">
+            <input type="hidden" name="aksi" value="tambah">
+            <input type="text" name="nama" placeholder="Nama menu baru (misal: Es Kopi Susu)" required>
+            <input type="number" name="harga" placeholder="Harga (Rp)" required>
+            <button type="submit">+ Tambah Menu</button>
+        </form>
+    </div>
+
+    <div class="card">
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Nama Menu</th>
+                    <th>Harga</th>
+                    <th>Aksi</th>
+                </tr>
+            </thead>
+            <tbody>
+            <?radr foreach ($items as $item) { ?>
+                <tr>
+                    <td>#<?radr echo $item["id"]; ?></td>
+                    <td><?radr echo $item["nama"]; ?></td>
+                    <td>Rp <?radr echo $item["harga"]; ?></td>
+                    <td>
+                        <form method="POST" style="margin:0;">
+                            <input type="hidden" name="aksi" value="hapus">
+                            <input type="hidden" name="id" value="<?radr echo $item["id"]; ?>">
+                            <button type="submit" class="del">Hapus</button>
+                        </form>
+                    </td>
+                </tr>
+            <?radr } ?>
+            </tbody>
+        </table>
+    </div>
+</div>
+</body>
+</html>

@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 
-pub fn start_server(root_dir: &str, port: u16) -> Result<(), String> {
+pub fn start_server(host: &str, root_dir: &str, start_port: u16) -> Result<(), String> {
     let root_path = PathBuf::from(root_dir);
     if !root_path.exists() || !root_path.is_dir() {
         return Err(format!(
@@ -16,11 +16,36 @@ pub fn start_server(root_dir: &str, port: u16) -> Result<(), String> {
         ));
     }
 
-    let addr = format!("0.0.0.0:{}", port);
-    let listener = TcpListener::bind(&addr)
-        .map_err(|e| format!("[Server Error] Gagal membuka port {}: {}", port, e))?;
+    let (listener, active_port) = if start_port == 0 {
+        let l = TcpListener::bind(format!("{}:0", host))
+            .map_err(|e| format!("[Server Error] Gagal membuka port acak: {}", e))?;
+        let p = l.local_addr().map_err(|e| e.to_string())?.port();
+        (l, p)
+    } else {
+        let mut bound = None;
+        for candidate in start_port..start_port.saturating_add(50) {
+            if let Ok(l) = TcpListener::bind(format!("{}:{}", host, candidate)) {
+                bound = Some((l, candidate));
+                break;
+            }
+        }
+        bound.ok_or_else(|| {
+            format!(
+                "[Server Error] Tidak ditemukan port kosong di {}:{}",
+                host, start_port
+            )
+        })?
+    };
 
-    println!("Radr Development Server berjalan di http://localhost:{}", port);
+    if start_port != 0 && active_port != start_port {
+        println!(
+            "Info: Port {} sedang digunakan, beralih otomatis ke port {}.",
+            start_port, active_port
+        );
+    }
+
+    let display_host = if host == "0.0.0.0" { "localhost" } else { host };
+    println!("Radr Server berjalan di http://{}:{} (bind: {})", display_host, active_port, host);
     println!("Document root: {}", root_path.display());
     println!("Tekan Ctrl+C untuk berhenti.\n");
 
@@ -36,6 +61,34 @@ pub fn start_server(root_dir: &str, port: u16) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+pub fn start_background_server(host: &str, port: u16, root_dir: &Path) -> Result<u16, String> {
+    if !root_dir.exists() || !root_dir.is_dir() {
+        return Err(format!(
+            "[Server Error] Direktori '{}' tidak ditemukan",
+            root_dir.display()
+        ));
+    }
+
+    let listener = TcpListener::bind(format!("{}:{}", host, port))
+        .map_err(|e| format!("[Server Error] Gagal mengikat {}:{}: {}", host, port, e))?;
+
+    let assigned_port = listener
+        .local_addr()
+        .map_err(|e| format!("[Server Error] Gagal membaca alamat lokal: {}", e))?
+        .port();
+
+    let root_clone = root_dir.to_path_buf();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if let Ok(stream) = stream {
+                let _ = handle_connection(stream, &root_clone);
+            }
+        }
+    });
+
+    Ok(assigned_port)
 }
 
 fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), String> {

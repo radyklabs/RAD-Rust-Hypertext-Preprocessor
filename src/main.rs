@@ -1,10 +1,13 @@
 mod ast;
+mod config;
+mod desktop;
 mod interpreter;
 mod lexer;
 mod parser;
 mod server;
 mod value;
 
+use config::{DesktopConfig, RadrConfig};
 use interpreter::Interpreter;
 use lexer::Lexer;
 use parser::Parser;
@@ -15,10 +18,39 @@ use value::{RadrArray, Value};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    let cfg = RadrConfig::load_from_exe_dir();
 
+    // Jika dijalankan tanpa argumen (misal klik dua kali radr.exe), ikuti "mode" di settings.json
     if args.len() < 2 {
-        print_usage();
-        process::exit(1);
+        match cfg.mode.as_str() {
+            "desktop" => {
+                let mut desk_cfg = cfg.desktop;
+                desk_cfg.entry = RadrConfig::resolve_relative_to_exe(&desk_cfg.entry)
+                    .to_string_lossy()
+                    .into_owned();
+                if let Err(e) = desktop::launch_desktop(&desk_cfg) {
+                    eprintln!("{}", e);
+                    process::exit(1);
+                }
+                return;
+            }
+            "serve" => {
+                let root_dir = RadrConfig::resolve_relative_to_exe(&cfg.server.root);
+                if let Err(e) = server::start_server(
+                    &cfg.server.host,
+                    &root_dir.to_string_lossy(),
+                    cfg.server.port,
+                ) {
+                    eprintln!("{}", e);
+                    process::exit(1);
+                }
+                return;
+            }
+            _ => {
+                print_usage();
+                process::exit(1);
+            }
+        }
     }
 
     match args[1].as_str() {
@@ -31,27 +63,95 @@ fn main() {
             run_file(&args[2]);
         }
         "serve" => {
-            let mut dir = ".".to_string();
-            let mut port: u16 = 8080;
+            let mut host = cfg.server.host;
+            let mut dir = cfg.server.root;
+            let mut port: u16 = cfg.server.port;
 
             let mut i = 2;
             while i < args.len() {
-                if args[i] == "--port" || args[i] == "-p" {
-                    if i + 1 < args.len() {
+                match args[i].as_str() {
+                    "--port" | "-p" if i + 1 < args.len() => {
                         port = args[i + 1].parse().unwrap_or_else(|_| {
                             eprintln!("Error: Nomor port tidak valid '{}'", args[i + 1]);
                             process::exit(1);
                         });
                         i += 2;
-                        continue;
                     }
-                } else {
-                    dir = args[i].clone();
+                    "--host" if i + 1 < args.len() => {
+                        host = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => {
+                        dir = args[i].clone();
+                        i += 1;
+                    }
                 }
-                i += 1;
             }
 
-            if let Err(e) = server::start_server(&dir, port) {
+            if let Err(e) = server::start_server(&host, &dir, port) {
+                eprintln!("{}", e);
+                process::exit(1);
+            }
+        }
+        "desktop" => {
+            let mut desk_cfg: DesktopConfig = cfg.desktop;
+            let mut i = 2;
+
+            // Jika argumen ke-2 bukan flag (--...), jadikan entry file
+            if i < args.len() && !args[i].starts_with('-') {
+                desk_cfg.entry = args[i].clone();
+                i += 1;
+            } else {
+                desk_cfg.entry = RadrConfig::resolve_relative_to_exe(&desk_cfg.entry)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--title" | "-t" if i + 1 < args.len() => {
+                        desk_cfg.title = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--width" | "-w" if i + 1 < args.len() => {
+                        desk_cfg.width = args[i + 1].parse().unwrap_or(desk_cfg.width);
+                        i += 2;
+                    }
+                    "--height" | "-h" if i + 1 < args.len() => {
+                        desk_cfg.height = args[i + 1].parse().unwrap_or(desk_cfg.height);
+                        i += 2;
+                    }
+                    "--frameless" => {
+                        desk_cfg.frameless = true;
+                        i += 1;
+                    }
+                    "--maximized" => {
+                        desk_cfg.maximized = true;
+                        i += 1;
+                    }
+                    "--fullscreen" => {
+                        desk_cfg.fullscreen = true;
+                        i += 1;
+                    }
+                    "--no-resize" => {
+                        desk_cfg.resizable = false;
+                        i += 1;
+                    }
+                    "--always-on-top" => {
+                        desk_cfg.always_on_top = true;
+                        i += 1;
+                    }
+                    "--devtools" => {
+                        desk_cfg.devtools = true;
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+
+            if let Err(e) = desktop::launch_desktop(&desk_cfg) {
                 eprintln!("{}", e);
                 process::exit(1);
             }
@@ -115,7 +215,18 @@ fn run_file(path: &str) {
 fn print_usage() {
     println!("Radr Language Runtime v0.1.0");
     println!("Penggunaan:");
-    println!("  radr run <file.radr>              Jalankan file .radr di terminal");
-    println!("  radr <file.radr>                  Jalan pintas menjalankan file .radr");
-    println!("  radr serve [folder] [--port 8080] Jalankan built-in HTTP server");
+    println!("  radr run <file.radr>                     Jalankan file .radr di terminal");
+    println!("  radr <file.radr>                         Jalan pintas menjalankan file .radr");
+    println!("  radr serve [folder] [--port 8080]        Jalankan built-in HTTP server");
+    println!("  radr desktop [file.radr] [opsi...]       Buka file .radr sebagai Desktop GUI");
+    println!("\nOpsi Desktop (bisa juga diatur via settings.json):");
+    println!("  --title, -t <teks>     Judul jendela aplikasi");
+    println!("  --width, -w <angka>    Lebar jendela (default: 1024)");
+    println!("  --height, -h <angka>   Tinggi jendela (default: 720)");
+    println!("  --frameless            Hilangkan title bar bawaan OS (custom HTML titlebar)");
+    println!("  --maximized            Buka jendela dalam ukuran penuh layar kerja");
+    println!("  --fullscreen           Mode layar penuh penuh tanpa taskbar");
+    println!("  --no-resize            Kunci ukuran jendela");
+    println!("  --always-on-top        Selalu tampil di atas jendela lain");
+    println!("  --devtools             Aktifkan Inspect Element (F12)");
 }
