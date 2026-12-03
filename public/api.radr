@@ -1,0 +1,32 @@
+<?radr
+header("Content-Type: application/json");
+$db = require_once "db.radr";
+
+$method = $_SERVER["REQUEST_METHOD"];
+
+if ($method === "POST") {
+    $payload = json_decode($_SERVER["RAW_BODY"]);
+    if ($payload == null || $payload["nama"] == null) {
+        http_response_code(400);
+        echo json_encode(["error" => "Field 'nama' dan 'harga' wajib diisi"]);
+        exit;
+    }
+
+    db_exec($db, "INSERT INTO menu (nama, harga) VALUES (?, ?)", [
+        $payload["nama"],
+        $payload["harga"],
+    ]);
+
+    http_response_code(201);
+    echo json_encode([
+        "status" => "created",
+        "id" => db_last_insert_id($db),
+    ]);
+    exit;
+}
+
+$rows = db_query($db, "SELECT * FROM menu ORDER BY id DESC");
+echo json_encode([
+    "total" => count($rows),
+    "data" => $rows,
+]);

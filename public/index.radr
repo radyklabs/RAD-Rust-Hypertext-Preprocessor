@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html>
+<head><title>Radr Web Server</title></head>
+<body>
+<?radr
+$pengunjung = "Tamu";
+if ($_GET["nama"] != null) {
+    $pengunjung = $_GET["nama"];
+}
+?>
+    <h1>Halo, <?radr echo $pengunjung; ?>!</h1>
+    <p>Metode HTTP: <?radr echo $_SERVER["REQUEST_METHOD"]; ?></p>
+    <p>Coba buka: <a href="/?nama=Rahendra">/?nama=Rahendra</a></p>
+</body>
+</html>

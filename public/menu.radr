@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head><title>Radr + SQLite</title></head>
+<body>
+<?radr
+$db = db_connect("katalog.db");
+
+db_exec($db, "CREATE TABLE IF NOT EXISTS menu (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    nama TEXT NOT NULL,
+    harga INTEGER NOT NULL
+)");
+
+$cek = db_query($db, "SELECT COUNT(*) AS total FROM menu");
+if ($cek[0]["total"] == 0) {
+    db_exec($db, "INSERT INTO menu (nama, harga) VALUES (?, ?)", ["Kyoto Butterscotch", 17000]);
+    db_exec($db, "INSERT INTO menu (nama, harga) VALUES (?, ?)", ["Kuro Aren", 15000]);
+    db_exec($db, "INSERT INTO menu (nama, harga) VALUES (?, ?)", ["Double Ristretto", 11000]);
+}
+
+$daftar = db_query($db, "SELECT * FROM menu WHERE harga >= ? ORDER BY harga DESC", [10000]);
+?>
+    <h1>Daftar Menu (Dari SQLite)</h1>
+    <table border="1" cellpadding="8" cellspacing="0">
+        <tr>
+            <th>ID</th>
+            <th>Nama Menu</th>
+            <th>Harga</th>
+        </tr>
+<?radr foreach ($daftar as $row) { ?>
+        <tr>
+            <td><?radr echo $row["id"]; ?></td>
+            <td><?radr echo $row["nama"]; ?></td>
+            <td>Rp <?radr echo $row["harga"]; ?></td>
+        </tr>
+<?radr } ?>
+    </table>
+</body>
+</html>

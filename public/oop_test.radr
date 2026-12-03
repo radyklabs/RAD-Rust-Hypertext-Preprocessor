@@ -1,0 +1,27 @@
+<?radr
+class Model {
+    protected $db;
+
+    public function __construct($dbPath) {
+        $this->db = db_connect($dbPath);
+    }
+}
+
+class MenuRepository extends Model {
+    public static $table = "menu";
+
+    public static function boot($dbPath) {
+        return new MenuRepository($dbPath);
+    }
+
+    public function all() {
+        return db_query($this->db, "SELECT * FROM " . self::$table . " ORDER BY id ASC");
+    }
+}
+
+header("Content-Type: application/json");
+$repo = MenuRepository::boot("katalog.db");
+echo json_encode([
+    "table" => MenuRepository::$table,
+    "items" => $repo->all(),
+]);

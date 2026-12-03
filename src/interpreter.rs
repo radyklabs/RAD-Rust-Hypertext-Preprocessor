@@ -1,0 +1,2001 @@
+use crate::ast::{
+    BinaryOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, PropertyDecl, Stmt, UnaryOp,
+};
+use crate::lexer::Lexer;
+use crate::parser::Parser;
+use crate::value::{ArrayKey, RadrArray, RadrEnumCase, RadrObject, Value};
+use rusqlite::types::{Value as SqlValue, ValueRef};
+use rusqlite::{params_from_iter, Connection};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+enum ControlFlow {
+    None,
+    Return(Value),
+    Throw(Value),
+    Exit,
+}
+
+#[derive(Debug, Clone)]
+struct ClassDef {
+    name: String,
+    parent: Option<String>,
+    properties: Vec<PropertyDecl>,
+    methods: HashMap<String, MethodDecl>,
+}
+
+#[derive(Debug, Clone)]
+struct InterfaceDef {
+    methods: Vec<MethodSignature>,
+}
+
+#[derive(Debug, Clone)]
+struct TraitDef {
+    properties: Vec<PropertyDecl>,
+    methods: Vec<MethodDecl>,
+}
+
+#[derive(Debug, Clone)]
+struct EnumDef {
+    name: String,
+    backed_type: Option<String>,
+    cases: Vec<RadrEnumCase>,
+    methods: HashMap<String, MethodDecl>,
+}
+
+pub struct Interpreter {
+    scopes: Vec<HashMap<String, Value>>,
+    functions: HashMap<String, Value>,
+    classes: HashMap<String, ClassDef>,
+    interfaces: HashMap<String, InterfaceDef>,
+    traits: HashMap<String, TraitDef>,
+    enums: HashMap<String, EnumDef>,
+    static_props: HashMap<(String, String), Value>,
+    class_stack: Vec<String>,
+    db_connections: HashMap<i64, Connection>,
+    next_db_id: i64,
+    current_file: Option<PathBuf>,
+    included_files: HashSet<PathBuf>,
+    pending_exception: Option<Value>,
+    pub response_status: u16,
+    pub response_headers: Vec<(String, String)>,
+    pub output: String,
+}
+
+impl Interpreter {
+    pub fn new() -> Self {
+        let mut interp = Self {
+            scopes: vec![HashMap::new()],
+            functions: HashMap::new(),
+            classes: HashMap::new(),
+            interfaces: HashMap::new(),
+            traits: HashMap::new(),
+            enums: HashMap::new(),
+            static_props: HashMap::new(),
+            class_stack: Vec::new(),
+            db_connections: HashMap::new(),
+            next_db_id: 1,
+            current_file: None,
+            included_files: HashSet::new(),
+            pending_exception: None,
+            response_status: 200,
+            response_headers: Vec::new(),
+            output: String::new(),
+        };
+        interp.register_builtin_exceptions();
+        interp
+    }
+
+    fn register_builtin_exceptions(&mut self) {
+        let mut base_methods = HashMap::new();
+        base_methods.insert(
+            "__construct".to_string(),
+            MethodDecl {
+                name: "__construct".to_string(),
+                is_static: false,
+                params: vec!["message".to_string(), "code".to_string()],
+                body: vec![
+                    Stmt::ExprStmt(Expr::Assign {
+                        target: Box::new(Expr::MemberAccess {
+                            object: Box::new(Expr::Variable("this".to_string())),
+                            member: "message".to_string(),
+                        }),
+                        value: Box::new(Expr::Variable("message".to_string())),
+                    }),
+                    Stmt::ExprStmt(Expr::Assign {
+                        target: Box::new(Expr::MemberAccess {
+                            object: Box::new(Expr::Variable("this".to_string())),
+                            member: "code".to_string(),
+                        }),
+                        value: Box::new(Expr::Variable("code".to_string())),
+                    }),
+                ],
+            },
+        );
+        base_methods.insert(
+            "getMessage".to_string(),
+            MethodDecl {
+                name: "getMessage".to_string(),
+                is_static: false,
+                params: Vec::new(),
+                body: vec![Stmt::Return(Some(Expr::MemberAccess {
+                    object: Box::new(Expr::Variable("this".to_string())),
+                    member: "message".to_string(),
+                }))],
+            },
+        );
+        base_methods.insert(
+            "getCode".to_string(),
+            MethodDecl {
+                name: "getCode".to_string(),
+                is_static: false,
+                params: Vec::new(),
+                body: vec![Stmt::Return(Some(Expr::MemberAccess {
+                    object: Box::new(Expr::Variable("this".to_string())),
+                    member: "code".to_string(),
+                }))],
+            },
+        );
+
+        self.classes.insert(
+            "Exception".to_string(),
+            ClassDef {
+                name: "Exception".to_string(),
+                parent: None,
+                properties: vec![
+                    PropertyDecl {
+                        name: "message".to_string(),
+                        is_static: false,
+                        default: Some(Expr::Literal(Literal::String(String::new()))),
+                    },
+                    PropertyDecl {
+                        name: "code".to_string(),
+                        is_static: false,
+                        default: Some(Expr::Literal(Literal::Int(0))),
+                    },
+                ],
+                methods: base_methods,
+            },
+        );
+
+        for sub in ["RuntimeException", "InvalidArgumentException", "ValueError"] {
+            self.classes.insert(
+                sub.to_string(),
+                ClassDef {
+                    name: sub.to_string(),
+                    parent: Some("Exception".to_string()),
+                    properties: Vec::new(),
+                    methods: HashMap::new(),
+                },
+            );
+        }
+    }
+
+    pub fn set_global(&mut self, name: &str, value: Value) {
+        if let Some(global_scope) = self.scopes.first_mut() {
+            global_scope.insert(name.to_string(), value);
+        }
+    }
+
+    pub fn set_current_file(&mut self, path: &Path) {
+        if let Ok(canon) = fs::canonicalize(path) {
+            self.included_files.insert(canon.clone());
+            self.current_file = Some(canon);
+        } else {
+            self.current_file = Some(path.to_path_buf());
+        }
+    }
+
+    pub fn run(&mut self, statements: &[Stmt]) -> Result<String, String> {
+        for stmt in statements {
+            match self.execute_stmt(stmt)? {
+                ControlFlow::Return(_) | ControlFlow::Exit => break,
+                ControlFlow::Throw(exc) => {
+                    return Err(self.format_uncaught_exception(&exc));
+                }
+                ControlFlow::None => {}
+            }
+        }
+        Ok(self.output.clone())
+    }
+
+    fn execute_stmt(&mut self, stmt: &Stmt) -> Result<ControlFlow, String> {
+        match stmt {
+            Stmt::RawHtml(html) => {
+                self.output.push_str(html);
+                Ok(ControlFlow::None)
+            }
+            Stmt::Echo(exprs) => {
+                for expr in exprs {
+                    match self.eval_expr(expr) {
+                        Ok(val) => self.output.push_str(&val.to_radr_string()),
+                        Err(e) if e == "__RADR_THROW__" => {
+                            let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                            return Ok(ControlFlow::Throw(exc));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::ExprStmt(expr) => {
+                if let Expr::Die(msg_opt) = expr {
+                    if let Some(msg_expr) = msg_opt {
+                        match self.eval_expr(msg_expr) {
+                            Ok(val) => self.output.push_str(&val.to_radr_string()),
+                            Err(e) if e == "__RADR_THROW__" => {
+                                let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                                return Ok(ControlFlow::Throw(exc));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    return Ok(ControlFlow::Exit);
+                }
+                match self.eval_expr(expr) {
+                    Ok(_) => Ok(ControlFlow::None),
+                    Err(e) if e == "__RADR_THROW__" => {
+                        let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                        Ok(ControlFlow::Throw(exc))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_if_branches,
+                else_branch,
+            } => {
+                let cond_val = match self.eval_expr(condition) {
+                    Ok(v) => v,
+                    Err(e) if e == "__RADR_THROW__" => {
+                        let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                        return Ok(ControlFlow::Throw(exc));
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                if cond_val.is_truthy() {
+                    return self.execute_block(then_branch);
+                }
+                for (elif_cond, elif_body) in else_if_branches {
+                    let elif_val = match self.eval_expr(elif_cond) {
+                        Ok(v) => v,
+                        Err(e) if e == "__RADR_THROW__" => {
+                            let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                            return Ok(ControlFlow::Throw(exc));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if elif_val.is_truthy() {
+                        return self.execute_block(elif_body);
+                    }
+                }
+                if let Some(else_stmts) = else_branch {
+                    return self.execute_block(else_stmts);
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::While { condition, body } => {
+                loop {
+                    let cond_val = match self.eval_expr(condition) {
+                        Ok(v) => v,
+                        Err(e) if e == "__RADR_THROW__" => {
+                            let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                            return Ok(ControlFlow::Throw(exc));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if !cond_val.is_truthy() {
+                        break;
+                    }
+                    match self.execute_block(body)? {
+                        ControlFlow::Return(val) => return Ok(ControlFlow::Return(val)),
+                        ControlFlow::Throw(exc) => return Ok(ControlFlow::Throw(exc)),
+                        ControlFlow::Exit => return Ok(ControlFlow::Exit),
+                        ControlFlow::None => {}
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::ForEach {
+                iterable,
+                key_var,
+                value_var,
+                body,
+            } => {
+                let iter_val = match self.eval_expr(iterable) {
+                    Ok(v) => v,
+                    Err(e) if e == "__RADR_THROW__" => {
+                        let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                        return Ok(ControlFlow::Throw(exc));
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let entries = match iter_val {
+                    Value::Array(arr) => arr.entries,
+                    _ => return Err("[Runtime Error] Argumen 'foreach' harus berupa array".to_string()),
+                };
+
+                for (k, v) in entries {
+                    if let Some(k_name) = key_var {
+                        let key_val = match k {
+                            ArrayKey::Int(i) => Value::Int(i),
+                            ArrayKey::Str(s) => Value::String(s),
+                        };
+                        self.set_var(k_name, key_val);
+                    }
+                    self.set_var(value_var, v);
+
+                    match self.execute_block(body)? {
+                        ControlFlow::Return(ret_val) => return Ok(ControlFlow::Return(ret_val)),
+                        ControlFlow::Throw(exc) => return Ok(ControlFlow::Throw(exc)),
+                        ControlFlow::Exit => return Ok(ControlFlow::Exit),
+                        ControlFlow::None => {}
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::Function { name, params, body } => {
+                self.functions.insert(
+                    name.clone(),
+                    Value::UserFunction {
+                        params: params.clone(),
+                        body: body.clone(),
+                    },
+                );
+                Ok(ControlFlow::None)
+            }
+            Stmt::Return(expr_opt) => {
+                let val = match expr_opt {
+                    Some(expr) => match self.eval_expr(expr) {
+                        Ok(v) => v,
+                        Err(e) if e == "__RADR_THROW__" => {
+                            let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                            return Ok(ControlFlow::Throw(exc));
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    None => Value::Null,
+                };
+                Ok(ControlFlow::Return(val))
+            }
+            Stmt::InterfaceDecl { name, methods } => {
+                self.interfaces.insert(
+                    name.clone(),
+                    InterfaceDef {
+                        methods: methods.clone(),
+                    },
+                );
+                Ok(ControlFlow::None)
+            }
+            Stmt::TraitDecl {
+                name,
+                properties,
+                methods,
+            } => {
+                self.traits.insert(
+                    name.clone(),
+                    TraitDef {
+                        properties: properties.clone(),
+                        methods: methods.clone(),
+                    },
+                );
+                Ok(ControlFlow::None)
+            }
+            Stmt::ClassDecl {
+                name,
+                parent,
+                interfaces,
+                traits,
+                properties,
+                methods,
+            } => {
+                let mut merged_props = Vec::new();
+                let mut method_map = HashMap::new();
+
+                for trait_name in traits {
+                    let t_def = self.traits.get(trait_name).cloned().ok_or_else(|| {
+                        format!("[Fatal Error] Trait '{}' tidak ditemukan", trait_name)
+                    })?;
+                    merged_props.extend(t_def.properties);
+                    for m in t_def.methods {
+                        method_map.insert(m.name.clone(), m);
+                    }
+                }
+
+                merged_props.extend(properties.clone());
+                for m in methods {
+                    method_map.insert(m.name.clone(), m.clone());
+                }
+
+                for prop in &merged_props {
+                    if prop.is_static {
+                        let init_val = match &prop.default {
+                            Some(expr) => self.eval_expr(expr)?,
+                            None => Value::Null,
+                        };
+                        self.static_props
+                            .insert((name.clone(), prop.name.clone()), init_val);
+                    }
+                }
+
+                self.classes.insert(
+                    name.clone(),
+                    ClassDef {
+                        name: name.clone(),
+                        parent: parent.clone(),
+                        properties: merged_props,
+                        methods: method_map,
+                    },
+                );
+
+                self.validate_interfaces(name, interfaces)?;
+                Ok(ControlFlow::None)
+            }
+            Stmt::EnumDecl {
+                name,
+                backed_type,
+                interfaces,
+                cases,
+                methods,
+            } => {
+                let mut eval_cases = Vec::new();
+                for c in cases {
+                    let val_opt = match (&backed_type, &c.value) {
+                        (Some(expected_type), Some(expr)) => {
+                            let v = self.eval_expr(expr)?;
+                            let valid = match (expected_type.as_str(), &v) {
+                                ("string", Value::String(_)) => true,
+                                ("int", Value::Int(_)) => true,
+                                _ => false,
+                            };
+                            if !valid {
+                                return Err(format!(
+                                    "[Fatal Error] Case '{}::{}' harus bertipe {}",
+                                    name, c.name, expected_type
+                                ));
+                            }
+                            Some(Box::new(v))
+                        }
+                        (Some(_), None) => {
+                            return Err(format!(
+                                "[Fatal Error] Backed enum '{}::{}' wajib memiliki nilai",
+                                name, c.name
+                            ));
+                        }
+                        (None, Some(_)) => {
+                            return Err(format!(
+                                "[Fatal Error] Pure enum '{}' tidak boleh memiliki nilai pada case '{}'",
+                                name, c.name
+                            ));
+                        }
+                        (None, None) => None,
+                    };
+
+                    eval_cases.push(RadrEnumCase {
+                        enum_name: name.clone(),
+                        case_name: c.name.clone(),
+                        backed_value: val_opt,
+                    });
+                }
+
+                let mut method_map = HashMap::new();
+                for m in methods {
+                    method_map.insert(m.name.clone(), m.clone());
+                }
+
+                for iface_name in interfaces {
+                    let iface = self.interfaces.get(iface_name).cloned().ok_or_else(|| {
+                        format!("[Fatal Error] Interface '{}' tidak ditemukan", iface_name)
+                    })?;
+                    for sig in &iface.methods {
+                        let m = method_map.get(&sig.name).ok_or_else(|| {
+                            format!(
+                                "[Fatal Error] Enum '{}' harus mengimplementasikan '{}::{}()'",
+                                name, iface_name, sig.name
+                            )
+                        })?;
+                        if m.params.len() < sig.params.len() {
+                            return Err(format!(
+                                "[Fatal Error] Deklarasi '{}::{}()' tidak cocok dengan interface '{}'",
+                                name, sig.name, iface_name
+                            ));
+                        }
+                    }
+                }
+
+                self.enums.insert(
+                    name.clone(),
+                    EnumDef {
+                        name: name.clone(),
+                        backed_type: backed_type.clone(),
+                        cases: eval_cases,
+                        methods: method_map,
+                    },
+                );
+                Ok(ControlFlow::None)
+            }
+            Stmt::Throw(expr) => {
+                let exc = match self.eval_expr(expr) {
+                    Ok(v) => v,
+                    Err(e) if e == "__RADR_THROW__" => {
+                        self.pending_exception.take().unwrap_or(Value::Null)
+                    }
+                    Err(e) => return Err(e),
+                };
+                Ok(ControlFlow::Throw(exc))
+            }
+            Stmt::TryCatch {
+                try_block,
+                catches,
+                finally_block,
+            } => {
+                let mut flow = self.execute_block(try_block)?;
+
+                if let ControlFlow::Throw(ref exc_val) = flow {
+                    for clause in catches {
+                        if self.matches_exception_types(exc_val, &clause.types) {
+                            if let Some(var_name) = &clause.var_name {
+                                self.set_var(var_name, exc_val.clone());
+                            }
+                            flow = self.execute_block(&clause.body)?;
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(fin_stmts) = finally_block {
+                    let fin_flow = self.execute_block(fin_stmts)?;
+                    if !matches!(fin_flow, ControlFlow::None) {
+                        return Ok(fin_flow);
+                    }
+                }
+
+                Ok(flow)
+            }
+        }
+    }
+
+    fn execute_block(&mut self, stmts: &[Stmt]) -> Result<ControlFlow, String> {
+        for stmt in stmts {
+            match self.execute_stmt(stmt)? {
+                ControlFlow::Return(val) => return Ok(ControlFlow::Return(val)),
+                ControlFlow::Throw(exc) => return Ok(ControlFlow::Throw(exc)),
+                ControlFlow::Exit => return Ok(ControlFlow::Exit),
+                ControlFlow::None => {}
+            }
+        }
+        Ok(ControlFlow::None)
+    }
+
+    // --- Evaluasi Expressions ---
+
+    fn eval_expr(&mut self, expr: &Expr) -> Result<Value, String> {
+        match expr {
+            Expr::Literal(lit) => Ok(match lit {
+                Literal::Int(i) => Value::Int(*i),
+                Literal::Float(f) => Value::Float(*f),
+                Literal::String(s) => Value::String(s.clone()),
+                Literal::Bool(b) => Value::Bool(*b),
+                Literal::Null => Value::Null,
+            }),
+            Expr::Variable(name) => self.get_var(name),
+            Expr::Assign { target, value } => {
+                let val = self.eval_expr(value)?;
+                self.assign_target(target, val.clone())?;
+                Ok(val)
+            }
+            Expr::Unary { op, right } => {
+                let r_val = self.eval_expr(right)?;
+                match op {
+                    UnaryOp::Not => Ok(Value::Bool(!r_val.is_truthy())),
+                    UnaryOp::Negate => match r_val {
+                        Value::Int(i) => Ok(Value::Int(-i)),
+                        Value::Float(f) => Ok(Value::Float(-f)),
+                        _ => Err("[Runtime Error] Operator '-' hanya untuk angka".to_string()),
+                    },
+                }
+            }
+            Expr::Binary { left, op, right } => self.eval_binary(left, *op, right),
+            Expr::Array(entries) => {
+                let mut arr = RadrArray::new();
+                for entry in entries {
+                    let val = self.eval_expr(&entry.value)?;
+                    match &entry.key {
+                        Some(k_expr) => {
+                            let key = self.eval_expr(k_expr)?.to_array_key()?;
+                            arr.set(key, val);
+                        }
+                        None => arr.push(val),
+                    }
+                }
+                Ok(Value::Array(arr))
+            }
+            Expr::IndexAccess { target, index } => {
+                let target_val = self.eval_expr(target)?;
+                let idx_expr = index
+                    .as_ref()
+                    .ok_or_else(|| "[Runtime Error] Tidak bisa membaca indeks kosong '[]'".to_string())?;
+                let key = self.eval_expr(idx_expr)?.to_array_key()?;
+
+                match target_val {
+                    Value::Array(arr) => Ok(arr.get(&key).cloned().unwrap_or(Value::Null)),
+                    _ => Err("[Runtime Error] Mencoba mengakses indeks pada tipe bukan array".to_string()),
+                }
+            }
+            Expr::Match { subject, arms } => {
+                let subj_val = self.eval_expr(subject)?;
+                for arm in arms {
+                    match &arm.patterns {
+                        Some(patterns) => {
+                            for pat_expr in patterns {
+                                let pat_val = self.eval_expr(pat_expr)?;
+                                if self.is_strict_equal(&subj_val, &pat_val) {
+                                    return self.eval_expr(&arm.body);
+                                }
+                            }
+                        }
+                        None => return self.eval_expr(&arm.body),
+                    }
+                }
+                Err("[Runtime Error] UnhandledMatchError: tidak ada lengan match yang cocok".to_string())
+            }
+            Expr::ArrowFn { params, body } => Ok(Value::ArrowFn {
+                params: params.clone(),
+                body: body.clone(),
+            }),
+            Expr::Include { kind, path } => {
+                let path_str = self.eval_expr(path)?.to_radr_string();
+                self.eval_include(*kind, &path_str)
+            }
+            Expr::Die(msg_opt) => {
+                if let Some(msg_expr) = msg_opt {
+                    let val = self.eval_expr(msg_expr)?;
+                    self.output.push_str(&val.to_radr_string());
+                }
+                Err("__RADR_EXIT__".to_string())
+            }
+            Expr::Call { callee, args } => self.eval_call(callee, args),
+            Expr::New { class_name, args } => {
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr(a)?);
+                }
+                self.instantiate_class(class_name, eval_args)
+            }
+            Expr::MemberAccess { object, member } => {
+                let obj_val = self.eval_expr(object)?;
+                match obj_val {
+                    Value::Object(obj_rc) => Ok(obj_rc
+                        .borrow()
+                        .properties
+                        .get(member)
+                        .cloned()
+                        .unwrap_or(Value::Null)),
+                    Value::EnumCase(ec) => match member.as_str() {
+                        "name" => Ok(Value::String(ec.case_name.clone())),
+                        "value" => Ok(ec
+                            .backed_value
+                            .as_deref()
+                            .cloned()
+                            .unwrap_or(Value::Null)),
+                        _ => Err(format!(
+                            "[Runtime Error] Properti '{}::${}' tidak ada pada enum",
+                            ec.enum_name, member
+                        )),
+                    },
+                    _ => Err("[Runtime Error] Operator '->' hanya bisa dipakai pada object".to_string()),
+                }
+            }
+            Expr::MethodCall {
+                object,
+                method,
+                args,
+            } => {
+                let obj_val = self.eval_expr(object)?;
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr(a)?);
+                }
+                if let Value::EnumCase(ref ec) = obj_val {
+                    return self.call_enum_instance_method(ec, method, eval_args);
+                }
+                self.call_instance_method(obj_val, method, eval_args)
+            }
+            Expr::StaticAccess { class_name, member } => {
+                let target_class = self.resolve_class_keyword(class_name)?;
+                if let Some(enum_def) = self.enums.get(&target_class) {
+                    if let Some(found_case) =
+                        enum_def.cases.iter().find(|c| c.case_name == *member)
+                    {
+                        return Ok(Value::EnumCase(found_case.clone()));
+                    }
+                    return Err(format!(
+                        "[Runtime Error] Case '{}::{}' tidak ditemukan pada enum",
+                        target_class, member
+                    ));
+                }
+                self.get_static_prop(&target_class, member)
+            }
+            Expr::StaticCall {
+                class_name,
+                method,
+                args,
+            } => {
+                let target_class = self.resolve_class_keyword(class_name)?;
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    eval_args.push(self.eval_expr(a)?);
+                }
+                if self.enums.contains_key(&target_class) {
+                    return self.call_enum_static_method(&target_class, method, eval_args);
+                }
+                self.call_static_method(&target_class, method, eval_args)
+            }
+        }
+    }
+
+    fn eval_include(&mut self, kind: IncludeKind, raw_path: &str) -> Result<Value, String> {
+        let candidate = Path::new(raw_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(ref cur) = self.current_file {
+            if let Some(parent) = cur.parent() {
+                parent.join(candidate)
+            } else {
+                candidate.to_path_buf()
+            }
+        } else {
+            candidate.to_path_buf()
+        };
+
+        let is_required = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
+        let is_once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
+
+        let canon = match fs::canonicalize(&resolved) {
+            Ok(p) => p,
+            Err(_) => {
+                if is_required {
+                    return Err(format!(
+                        "[Fatal Error] require(): Gagal membuka file '{}'",
+                        resolved.display()
+                    ));
+                } else {
+                    eprintln!(
+                        "[Warning] include(): Gagal membuka file '{}'",
+                        resolved.display()
+                    );
+                    return Ok(Value::Bool(false));
+                }
+            }
+        };
+
+        if is_once && self.included_files.contains(&canon) {
+            return Ok(Value::Bool(true));
+        }
+
+        let source = fs::read_to_string(&canon).map_err(|e| {
+            format!(
+                "[Runtime Error] Gagal membaca '{}': {}",
+                canon.display(),
+                e
+            )
+        })?;
+
+        self.included_files.insert(canon.clone());
+
+        let mut lexer = Lexer::new(&source);
+        let tokens = lexer.tokenize()?;
+        let mut parser = Parser::new(tokens);
+        let stmts = parser.parse()?;
+
+        let prev_file = self.current_file.replace(canon);
+        let exec_res = self.execute_block(&stmts);
+        self.current_file = prev_file;
+
+        match exec_res? {
+            ControlFlow::Return(val) => Ok(val),
+            ControlFlow::None => Ok(Value::Int(1)),
+            ControlFlow::Throw(exc) => {
+                self.pending_exception = Some(exc);
+                Err("__RADR_THROW__".to_string())
+            }
+            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+        }
+    }
+
+    fn eval_binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Result<Value, String> {
+        if op == BinaryOp::And {
+            let l = self.eval_expr(left)?;
+            if !l.is_truthy() {
+                return Ok(Value::Bool(false));
+            }
+            return Ok(Value::Bool(self.eval_expr(right)?.is_truthy()));
+        }
+        if op == BinaryOp::Or {
+            let l = self.eval_expr(left)?;
+            if l.is_truthy() {
+                return Ok(Value::Bool(true));
+            }
+            return Ok(Value::Bool(self.eval_expr(right)?.is_truthy()));
+        }
+
+        let l = self.eval_expr(left)?;
+        let r = self.eval_expr(right)?;
+
+        match op {
+            BinaryOp::Concat => Ok(Value::String(format!(
+                "{}{}",
+                l.to_radr_string(),
+                r.to_radr_string()
+            ))),
+            BinaryOp::Add => self.numeric_op(&l, &r, |a, b| a + b, |a, b| a + b),
+            BinaryOp::Sub => self.numeric_op(&l, &r, |a, b| a - b, |a, b| a - b),
+            BinaryOp::Mul => self.numeric_op(&l, &r, |a, b| a * b, |a, b| a * b),
+            BinaryOp::Div => {
+                if self.is_zero(&r) {
+                    return Err("[Runtime Error] DivisionByZeroError: pembagian dengan nol".to_string());
+                }
+                self.numeric_op(&l, &r, |a, b| a / b, |a, b| a / b)
+            }
+            BinaryOp::Mod => match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) => {
+                    if *b == 0 {
+                        Err("[Runtime Error] Modulo dengan nol".to_string())
+                    } else {
+                        Ok(Value::Int(a % b))
+                    }
+                }
+                _ => Err("[Runtime Error] Operator '%' membutuhkan integer".to_string()),
+            },
+            BinaryOp::StrictEq => Ok(Value::Bool(self.is_strict_equal(&l, &r))),
+            BinaryOp::StrictNotEq => Ok(Value::Bool(!self.is_strict_equal(&l, &r))),
+            BinaryOp::Eq => Ok(Value::Bool(self.is_loose_equal(&l, &r))),
+            BinaryOp::NotEq => Ok(Value::Bool(!self.is_loose_equal(&l, &r))),
+            BinaryOp::Lt => self.compare_op(&l, &r, |a, b| a < b, |a, b| a < b),
+            BinaryOp::Gt => self.compare_op(&l, &r, |a, b| a > b, |a, b| a > b),
+            BinaryOp::LtEq => self.compare_op(&l, &r, |a, b| a <= b, |a, b| a <= b),
+            BinaryOp::GtEq => self.compare_op(&l, &r, |a, b| a >= b, |a, b| a >= b),
+            BinaryOp::And | BinaryOp::Or => unreachable!(),
+        }
+    }
+
+    fn eval_call(&mut self, callee: &str, arg_exprs: &[Expr]) -> Result<Value, String> {
+        let mut args = Vec::with_capacity(arg_exprs.len());
+        for arg_expr in arg_exprs {
+            args.push(self.eval_expr(arg_expr)?);
+        }
+
+        if let Some(res) = self.call_builtin(callee, &args)? {
+            return Ok(res);
+        }
+
+        let func_val = if let Some(f) = self.functions.get(callee).cloned() {
+            f
+        } else if let Ok(v) = self.get_var(callee) {
+            v
+        } else {
+            return Err(format!(
+                "[Runtime Error] Fungsi '{}' tidak ditemukan",
+                callee
+            ));
+        };
+
+        self.invoke_callable(func_val, args)
+    }
+
+    fn invoke_callable(&mut self, callable: Value, args: Vec<Value>) -> Result<Value, String> {
+        match callable {
+            Value::UserFunction { params, body } => {
+                let mut local_scope = HashMap::new();
+                for (i, param_name) in params.iter().enumerate() {
+                    let arg_val = args.get(i).cloned().unwrap_or(Value::Null);
+                    local_scope.insert(param_name.clone(), arg_val);
+                }
+
+                self.scopes.push(local_scope);
+                let result = self.execute_block(&body);
+                self.scopes.pop();
+
+                match result? {
+                    ControlFlow::Return(val) => Ok(val),
+                    ControlFlow::None => Ok(Value::Null),
+                    ControlFlow::Throw(exc) => {
+                        self.pending_exception = Some(exc);
+                        Err("__RADR_THROW__".to_string())
+                    }
+                    ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+                }
+            }
+            Value::ArrowFn { params, body } => {
+                let mut local_scope = self.current_scope().clone();
+                for (i, param_name) in params.iter().enumerate() {
+                    let arg_val = args.get(i).cloned().unwrap_or(Value::Null);
+                    local_scope.insert(param_name.clone(), arg_val);
+                }
+
+                self.scopes.push(local_scope);
+                let res = self.eval_expr(&body);
+                self.scopes.pop();
+                res
+            }
+            _ => Err("[Runtime Error] Nilai tidak bisa dipanggil sebagai fungsi".to_string()),
+        }
+    }
+
+    fn call_builtin(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, String> {
+        match name {
+            // --- HTTP Response Helpers ---
+            "header" => {
+                let raw = args
+                    .first()
+                    .ok_or("[Runtime Error] header() butuh 1 argumen")?
+                    .to_radr_string();
+                if let Some((k, v)) = raw.split_once(':') {
+                    let key = k.trim().to_string();
+                    let val = v.trim().to_string();
+                    self.response_headers
+                        .retain(|(ek, _)| !ek.eq_ignore_ascii_case(&key));
+                    self.response_headers.push((key, val));
+                }
+                Ok(Some(Value::Null))
+            }
+            "http_response_code" => {
+                if let Some(code_val) = args.first() {
+                    if let Value::Int(code) = code_val {
+                        self.response_status = *code as u16;
+                    }
+                }
+                Ok(Some(Value::Int(self.response_status as i64)))
+            }
+
+            // --- JSON (PHP 8.1 / 8.3) ---
+            "json_encode" => {
+                let val = args
+                    .first()
+                    .ok_or("[Runtime Error] json_encode() butuh minimal 1 argumen")?;
+                let json_val = Self::radr_to_json(val);
+                let out = serde_json::to_string(&json_val)
+                    .map_err(|e| format!("[JSON Error] Gagal encode JSON: {}", e))?;
+                Ok(Some(Value::String(out)))
+            }
+            "json_decode" => {
+                let raw = args
+                    .first()
+                    .ok_or("[Runtime Error] json_decode() butuh minimal 1 argumen")?
+                    .to_radr_string();
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(parsed) => Ok(Some(Self::json_to_radr(parsed))),
+                    Err(_) => Ok(Some(Value::Null)),
+                }
+            }
+            "json_validate" => {
+                let raw = args
+                    .first()
+                    .ok_or("[Runtime Error] json_validate() butuh 1 argumen")?
+                    .to_radr_string();
+                let is_valid = serde_json::from_str::<serde_json::Value>(&raw).is_ok();
+                Ok(Some(Value::Bool(is_valid)))
+            }
+
+            // --- Array & PHP 8.1 - 8.5 Helpers ---
+            "count" => {
+                let arr = args.first().ok_or("[Runtime Error] count() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(Value::Int(a.entries.len() as i64))),
+                    _ => Err("[Runtime Error] count() hanya menerima array".to_string()),
+                }
+            }
+            "array_is_list" => {
+                let arr = args
+                    .first()
+                    .ok_or("[Runtime Error] array_is_list() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => {
+                        let is_list = a
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .all(|(i, (k, _))| k == &ArrayKey::Int(i as i64));
+                        Ok(Some(Value::Bool(is_list)))
+                    }
+                    _ => Err("[Runtime Error] array_is_list() hanya menerima array".to_string()),
+                }
+            }
+            "array_first" => {
+                let arr = args
+                    .first()
+                    .ok_or("[Runtime Error] array_first() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(
+                        a.entries.first().map(|(_, v)| v.clone()).unwrap_or(Value::Null),
+                    )),
+                    _ => Err("[Runtime Error] array_first() hanya menerima array".to_string()),
+                }
+            }
+            "array_last" => {
+                let arr = args
+                    .first()
+                    .ok_or("[Runtime Error] array_last() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(
+                        a.entries.last().map(|(_, v)| v.clone()).unwrap_or(Value::Null),
+                    )),
+                    _ => Err("[Runtime Error] array_last() hanya menerima array".to_string()),
+                }
+            }
+            "array_keys" => {
+                let arr = args
+                    .first()
+                    .ok_or("[Runtime Error] array_keys() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => {
+                        let mut out = RadrArray::new();
+                        for (k, _) in &a.entries {
+                            match k {
+                                ArrayKey::Int(i) => out.push(Value::Int(*i)),
+                                ArrayKey::Str(s) => out.push(Value::String(s.clone())),
+                            }
+                        }
+                        Ok(Some(Value::Array(out)))
+                    }
+                    _ => Err("[Runtime Error] array_keys() hanya menerima array".to_string()),
+                }
+            }
+            "array_values" => {
+                let arr = args
+                    .first()
+                    .ok_or("[Runtime Error] array_values() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => {
+                        let mut out = RadrArray::new();
+                        for (_, v) in &a.entries {
+                            out.push(v.clone());
+                        }
+                        Ok(Some(Value::Array(out)))
+                    }
+                    _ => Err("[Runtime Error] array_values() hanya menerima array".to_string()),
+                }
+            }
+            "in_array" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] in_array() butuh 2 argumen ($needle, $haystack)".to_string());
+                }
+                let needle = &args[0];
+                let strict = args.get(2).map(|v| v.is_truthy()).unwrap_or(false);
+                match &args[1] {
+                    Value::Array(a) => {
+                        let found = a.entries.iter().any(|(_, v)| {
+                            if strict {
+                                self.is_strict_equal(needle, v)
+                            } else {
+                                self.is_loose_equal(needle, v)
+                            }
+                        });
+                        Ok(Some(Value::Bool(found)))
+                    }
+                    _ => Err("[Runtime Error] Argumen ke-2 in_array() harus array".to_string()),
+                }
+            }
+            "array_map" => {
+                if args.len() != 2 {
+                    return Err("[Runtime Error] array_map() butuh 2 argumen (callback, array)".to_string());
+                }
+                let callback = args[0].clone();
+                let arr = match &args[1] {
+                    Value::Array(a) => a.clone(),
+                    _ => return Err("[Runtime Error] Argumen ke-2 array_map() harus array".to_string()),
+                };
+
+                let mut mapped = RadrArray::new();
+                for (k, v) in arr.entries {
+                    let new_v = self.invoke_callable(callback.clone(), vec![v])?;
+                    mapped.set(k, new_v);
+                }
+                Ok(Some(Value::Array(mapped)))
+            }
+            "array_filter" => {
+                if args.is_empty() {
+                    return Err("[Runtime Error] array_filter() butuh minimal 1 argumen".to_string());
+                }
+                let arr = match &args[0] {
+                    Value::Array(a) => a.clone(),
+                    _ => return Err("[Runtime Error] Argumen ke-1 array_filter() harus array".to_string()),
+                };
+                let callback_opt = args.get(1).cloned();
+
+                let mut filtered = RadrArray::new();
+                for (k, v) in arr.entries {
+                    let keep = match &callback_opt {
+                        Some(cb) => self.invoke_callable(cb.clone(), vec![v.clone()])?.is_truthy(),
+                        None => v.is_truthy(),
+                    };
+                    if keep {
+                        filtered.set(k, v);
+                    }
+                }
+                Ok(Some(Value::Array(filtered)))
+            }
+            "array_find" => {
+                if args.len() != 2 {
+                    return Err("[Runtime Error] array_find() butuh 2 argumen ($array, $callback)".to_string());
+                }
+                let arr = match &args[0] {
+                    Value::Array(a) => a.clone(),
+                    _ => return Err("[Runtime Error] Argumen ke-1 array_find() harus array".to_string()),
+                };
+                let cb = args[1].clone();
+                for (_, v) in arr.entries {
+                    if self.invoke_callable(cb.clone(), vec![v.clone()])?.is_truthy() {
+                        return Ok(Some(v));
+                    }
+                }
+                Ok(Some(Value::Null))
+            }
+            "array_any" => {
+                if args.len() != 2 {
+                    return Err("[Runtime Error] array_any() butuh 2 argumen ($array, $callback)".to_string());
+                }
+                let arr = match &args[0] {
+                    Value::Array(a) => a.clone(),
+                    _ => return Err("[Runtime Error] Argumen ke-1 array_any() harus array".to_string()),
+                };
+                let cb = args[1].clone();
+                for (_, v) in arr.entries {
+                    if self.invoke_callable(cb.clone(), vec![v])?.is_truthy() {
+                        return Ok(Some(Value::Bool(true)));
+                    }
+                }
+                Ok(Some(Value::Bool(false)))
+            }
+            "array_all" => {
+                if args.len() != 2 {
+                    return Err("[Runtime Error] array_all() butuh 2 argumen ($array, $callback)".to_string());
+                }
+                let arr = match &args[0] {
+                    Value::Array(a) => a.clone(),
+                    _ => return Err("[Runtime Error] Argumen ke-1 array_all() harus array".to_string()),
+                };
+                let cb = args[1].clone();
+                for (_, v) in arr.entries {
+                    if !self.invoke_callable(cb.clone(), vec![v])?.is_truthy() {
+                        return Ok(Some(Value::Bool(false)));
+                    }
+                }
+                Ok(Some(Value::Bool(true)))
+            }
+
+            // --- String Helpers ---
+            "strlen" => {
+                let val = args.first().ok_or("[Runtime Error] strlen() butuh 1 argumen")?;
+                Ok(Some(Value::Int(val.to_radr_string().chars().count() as i64)))
+            }
+            "strtoupper" => {
+                let val = args.first().ok_or("[Runtime Error] strtoupper() butuh 1 argumen")?;
+                Ok(Some(Value::String(val.to_radr_string().to_uppercase())))
+            }
+            "strtolower" => {
+                let val = args.first().ok_or("[Runtime Error] strtolower() butuh 1 argumen")?;
+                Ok(Some(Value::String(val.to_radr_string().to_lowercase())))
+            }
+            "trim" => {
+                let val = args.first().ok_or("[Runtime Error] trim() butuh 1 argumen")?;
+                Ok(Some(Value::String(val.to_radr_string().trim().to_string())))
+            }
+            "explode" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] explode() butuh 2 argumen ($separator, $string)".to_string());
+                }
+                let sep = args[0].to_radr_string();
+                let text = args[1].to_radr_string();
+                let mut out = RadrArray::new();
+                for part in text.split(&sep) {
+                    out.push(Value::String(part.to_string()));
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "implode" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] implode() butuh 2 argumen ($separator, $array)".to_string());
+                }
+                let sep = args[0].to_radr_string();
+                match &args[1] {
+                    Value::Array(a) => {
+                        let parts: Vec<String> =
+                            a.entries.iter().map(|(_, v)| v.to_radr_string()).collect();
+                        Ok(Some(Value::String(parts.join(&sep))))
+                    }
+                    _ => Err("[Runtime Error] Argumen ke-2 implode() harus array".to_string()),
+                }
+            }
+
+            // --- SQLite Database Functions ---
+            "db_connect" => {
+                let path = args
+                    .first()
+                    .ok_or("[Runtime Error] db_connect() butuh 1 argumen (path file)")?
+                    .to_radr_string();
+
+                let conn = Connection::open(&path)
+                    .map_err(|e| format!("[DB Error] Gagal membuka database '{}': {}", path, e))?;
+
+                let id = self.next_db_id;
+                self.next_db_id += 1;
+                self.db_connections.insert(id, conn);
+
+                Ok(Some(Value::DbConn(id)))
+            }
+            "db_exec" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] db_exec() butuh minimal 2 argumen ($db, $sql, [$params])".to_string());
+                }
+                let conn_id = Self::extract_db_id(&args[0])?;
+                let sql = args[1].to_radr_string();
+                let sql_params = Self::extract_sql_params(args.get(2))?;
+
+                let conn = self
+                    .db_connections
+                    .get(&conn_id)
+                    .ok_or("[DB Error] Koneksi database tidak ditemukan atau sudah ditutup")?;
+
+                let affected = conn
+                    .execute(&sql, params_from_iter(sql_params))
+                    .map_err(|e| format!("[DB Error] Gagal eksekusi SQL: {}", e))?;
+
+                Ok(Some(Value::Int(affected as i64)))
+            }
+            "db_query" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] db_query() butuh minimal 2 argumen ($db, $sql, [$params])".to_string());
+                }
+                let conn_id = Self::extract_db_id(&args[0])?;
+                let sql = args[1].to_radr_string();
+                let sql_params = Self::extract_sql_params(args.get(2))?;
+
+                let conn = self
+                    .db_connections
+                    .get(&conn_id)
+                    .ok_or("[DB Error] Koneksi database tidak ditemukan atau sudah ditutup")?;
+
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("[DB Error] Query tidak valid: {}", e))?;
+
+                let col_names: Vec<String> = stmt
+                    .column_names()
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect();
+
+                let mut rows = stmt
+                    .query(params_from_iter(sql_params))
+                    .map_err(|e| format!("[DB Error] Gagal menjalankan query: {}", e))?;
+
+                let mut result_list = RadrArray::new();
+                while let Some(row) = rows
+                    .next()
+                    .map_err(|e| format!("[DB Error] Gagal membaca baris data: {}", e))?
+                {
+                    let mut row_assoc = RadrArray::new();
+                    for (i, col_name) in col_names.iter().enumerate() {
+                        let cell_val = match row.get_ref(i) {
+                            Ok(ValueRef::Null) => Value::Null,
+                            Ok(ValueRef::Integer(n)) => Value::Int(n),
+                            Ok(ValueRef::Real(f)) => Value::Float(f),
+                            Ok(ValueRef::Text(bytes)) => {
+                                Value::String(String::from_utf8_lossy(bytes).into_owned())
+                            }
+                            Ok(ValueRef::Blob(bytes)) => {
+                                Value::String(format!("<BLOB {} bytes>", bytes.len()))
+                            }
+                            Err(e) => return Err(format!("[DB Error] Gagal membaca kolom '{}': {}", col_name, e)),
+                        };
+                        row_assoc.set(ArrayKey::Str(col_name.clone()), cell_val);
+                    }
+                    result_list.push(Value::Array(row_assoc));
+                }
+
+                Ok(Some(Value::Array(result_list)))
+            }
+            "db_last_insert_id" => {
+                let val = args
+                    .first()
+                    .ok_or("[Runtime Error] db_last_insert_id() butuh 1 argumen ($db)")?;
+                let conn_id = Self::extract_db_id(val)?;
+                let conn = self
+                    .db_connections
+                    .get(&conn_id)
+                    .ok_or("[DB Error] Koneksi database tidak ditemukan")?;
+
+                Ok(Some(Value::Int(conn.last_insert_rowid())))
+            }
+
+            _ => Ok(None),
+        }
+    }
+
+    // --- Helper OOP, Enum & Exception ---
+
+    fn resolve_class_keyword(&self, name: &str) -> Result<String, String> {
+        match name {
+            "self" => self
+                .class_stack
+                .last()
+                .cloned()
+                .ok_or_else(|| "[Runtime Error] 'self' digunakan di luar konteks class/enum".to_string()),
+            "parent" => {
+                let current = self.class_stack.last().ok_or_else(|| {
+                    "[Runtime Error] 'parent' digunakan di luar konteks class".to_string()
+                })?;
+                let def = self
+                    .classes
+                    .get(current)
+                    .ok_or_else(|| format!("[Runtime Error] Class '{}' tidak ditemukan", current))?;
+                def.parent.clone().ok_or_else(|| {
+                    format!("[Runtime Error] Class '{}' tidak memiliki parent class", current)
+                })
+            }
+            other => Ok(other.to_string()),
+        }
+    }
+
+    fn collect_inheritance_chain(&self, class_name: &str) -> Result<Vec<ClassDef>, String> {
+        let mut chain = Vec::new();
+        let mut cursor = Some(class_name.to_string());
+        while let Some(curr_name) = cursor {
+            let def = self
+                .classes
+                .get(&curr_name)
+                .cloned()
+                .ok_or_else(|| format!("[Runtime Error] Class '{}' tidak ditemukan", curr_name))?;
+            cursor = def.parent.clone();
+            chain.push(def);
+        }
+        chain.reverse();
+        Ok(chain)
+    }
+
+    fn find_method_in_hierarchy(
+        &self,
+        start_class: &str,
+        method_name: &str,
+    ) -> Option<(String, MethodDecl)> {
+        let mut cursor = Some(start_class.to_string());
+        while let Some(curr_name) = cursor {
+            if let Some(def) = self.classes.get(&curr_name) {
+                if let Some(m) = def.methods.get(method_name) {
+                    return Some((curr_name, m.clone()));
+                }
+                cursor = def.parent.clone();
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    fn instantiate_class(&mut self, class_name: &str, args: Vec<Value>) -> Result<Value, String> {
+        let chain = self.collect_inheritance_chain(class_name)?;
+        let mut props = HashMap::new();
+
+        for def in &chain {
+            for prop in &def.properties {
+                if !prop.is_static {
+                    let val = match &prop.default {
+                        Some(expr) => self.eval_expr(expr)?,
+                        None => Value::Null,
+                    };
+                    props.insert(prop.name.clone(), val);
+                }
+            }
+        }
+
+        let obj_rc = Rc::new(RefCell::new(RadrObject {
+            class_name: class_name.to_string(),
+            properties: props,
+        }));
+        let obj_val = Value::Object(obj_rc);
+
+        if self.find_method_in_hierarchy(class_name, "__construct").is_some() {
+            self.call_instance_method(obj_val.clone(), "__construct", args)?;
+        }
+
+        Ok(obj_val)
+    }
+
+    fn call_instance_method(
+        &mut self,
+        obj_val: Value,
+        method_name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let class_name = match &obj_val {
+            Value::Object(obj_rc) => obj_rc.borrow().class_name.clone(),
+            _ => return Err("[Runtime Error] Memanggil method pada nilai bukan object".to_string()),
+        };
+
+        let (owner_class, method) = self
+            .find_method_in_hierarchy(&class_name, method_name)
+            .ok_or_else(|| {
+                format!(
+                    "[Runtime Error] Method '{}::{}()' tidak ditemukan",
+                    class_name, method_name
+                )
+            })?;
+
+        let mut local_scope = HashMap::new();
+        local_scope.insert("this".to_string(), obj_val);
+        for (i, param) in method.params.iter().enumerate() {
+            local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+        }
+
+        self.scopes.push(local_scope);
+        self.class_stack.push(owner_class);
+        let exec_res = self.execute_block(&method.body);
+        self.class_stack.pop();
+        self.scopes.pop();
+
+        match exec_res? {
+            ControlFlow::Return(v) => Ok(v),
+            ControlFlow::None => Ok(Value::Null),
+            ControlFlow::Throw(exc) => {
+                self.pending_exception = Some(exc);
+                Err("__RADR_THROW__".to_string())
+            }
+            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+        }
+    }
+
+    fn call_static_method(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let (owner_class, method) = self
+            .find_method_in_hierarchy(class_name, method_name)
+            .ok_or_else(|| {
+                format!(
+                    "[Runtime Error] Static method '{}::{}()' tidak ditemukan",
+                    class_name, method_name
+                )
+            })?;
+
+        let mut local_scope = HashMap::new();
+        if let Ok(this_val) = self.get_var("this") {
+            local_scope.insert("this".to_string(), this_val);
+        }
+        for (i, param) in method.params.iter().enumerate() {
+            local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+        }
+
+        self.scopes.push(local_scope);
+        self.class_stack.push(owner_class);
+        let exec_res = self.execute_block(&method.body);
+        self.class_stack.pop();
+        self.scopes.pop();
+
+        match exec_res? {
+            ControlFlow::Return(v) => Ok(v),
+            ControlFlow::None => Ok(Value::Null),
+            ControlFlow::Throw(exc) => {
+                self.pending_exception = Some(exc);
+                Err("__RADR_THROW__".to_string())
+            }
+            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+        }
+    }
+
+    fn call_enum_instance_method(
+        &mut self,
+        ec: &RadrEnumCase,
+        method_name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let enum_def = self.enums.get(&ec.enum_name).cloned().ok_or_else(|| {
+            format!("[Runtime Error] Enum '{}' tidak ditemukan", ec.enum_name)
+        })?;
+
+        let method = enum_def.methods.get(method_name).cloned().ok_or_else(|| {
+            format!(
+                "[Runtime Error] Method '{}::{}()' tidak ditemukan",
+                ec.enum_name, method_name
+            )
+        })?;
+
+        let mut local_scope = HashMap::new();
+        local_scope.insert("this".to_string(), Value::EnumCase(ec.clone()));
+        for (i, param) in method.params.iter().enumerate() {
+            local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+        }
+
+        self.scopes.push(local_scope);
+        self.class_stack.push(ec.enum_name.clone());
+        let exec_res = self.execute_block(&method.body);
+        self.class_stack.pop();
+        self.scopes.pop();
+
+        match exec_res? {
+            ControlFlow::Return(v) => Ok(v),
+            ControlFlow::None => Ok(Value::Null),
+            ControlFlow::Throw(exc) => {
+                self.pending_exception = Some(exc);
+                Err("__RADR_THROW__".to_string())
+            }
+            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+        }
+    }
+
+    fn call_enum_static_method(
+        &mut self,
+        enum_name: &str,
+        method_name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let enum_def = self.enums.get(enum_name).cloned().ok_or_else(|| {
+            format!("[Runtime Error] Enum '{}' tidak ditemukan", enum_name)
+        })?;
+
+        match method_name {
+            "cases" => {
+                let mut arr = RadrArray::new();
+                for c in enum_def.cases {
+                    arr.push(Value::EnumCase(c));
+                }
+                Ok(Value::Array(arr))
+            }
+            "from" | "tryFrom" => {
+                if enum_def.backed_type.is_none() {
+                    return Err(format!(
+                        "[Runtime Error] Pure enum '{}' tidak memiliki method '{}()'",
+                        enum_name, method_name
+                    ));
+                }
+                let needle = args.first().ok_or_else(|| {
+                    format!("[Runtime Error] {}::{}() butuh 1 argumen", enum_name, method_name)
+                })?;
+
+                for c in &enum_def.cases {
+                    if let Some(ref backed) = c.backed_value {
+                        if self.is_strict_equal(needle, backed) {
+                            return Ok(Value::EnumCase(c.clone()));
+                        }
+                    }
+                }
+
+                if method_name == "tryFrom" {
+                    Ok(Value::Null)
+                } else {
+                    let msg = format!(
+                        "\"{}\" is not a valid backing value for enum {}",
+                        needle.to_radr_string(),
+                        enum_name
+                    );
+                    let exc = self.instantiate_class("ValueError", vec![Value::String(msg)])?;
+                    self.pending_exception = Some(exc);
+                    Err("__RADR_THROW__".to_string())
+                }
+            }
+            custom => {
+                let method = enum_def.methods.get(custom).cloned().ok_or_else(|| {
+                    format!(
+                        "[Runtime Error] Static method '{}::{}()' tidak ditemukan",
+                        enum_name, custom
+                    )
+                })?;
+
+                let mut local_scope = HashMap::new();
+                for (i, param) in method.params.iter().enumerate() {
+                    local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
+                }
+
+                self.scopes.push(local_scope);
+                self.class_stack.push(enum_name.to_string());
+                let exec_res = self.execute_block(&method.body);
+                self.class_stack.pop();
+                self.scopes.pop();
+
+                match exec_res? {
+                    ControlFlow::Return(v) => Ok(v),
+                    ControlFlow::None => Ok(Value::Null),
+                    ControlFlow::Throw(exc) => {
+                        self.pending_exception = Some(exc);
+                        Err("__RADR_THROW__".to_string())
+                    }
+                    ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+                }
+            }
+        }
+    }
+
+    fn get_static_prop(&self, start_class: &str, member: &str) -> Result<Value, String> {
+        let mut cursor = Some(start_class.to_string());
+        while let Some(curr) = cursor {
+            if let Some(val) = self.static_props.get(&(curr.clone(), member.to_string())) {
+                return Ok(val.clone());
+            }
+            cursor = self.classes.get(&curr).and_then(|d| d.parent.clone());
+        }
+        Err(format!(
+            "[Runtime Error] Static property '{}::${}' tidak ditemukan",
+            start_class, member
+        ))
+    }
+
+    fn set_static_prop(&mut self, start_class: &str, member: &str, val: Value) -> Result<(), String> {
+        let mut cursor = Some(start_class.to_string());
+        while let Some(curr) = cursor {
+            let key = (curr.clone(), member.to_string());
+            if self.static_props.contains_key(&key) {
+                self.static_props.insert(key, val);
+                return Ok(());
+            }
+            cursor = self.classes.get(&curr).and_then(|d| d.parent.clone());
+        }
+        Err(format!(
+            "[Runtime Error] Static property '{}::${}' tidak ditemukan",
+            start_class, member
+        ))
+    }
+
+    fn validate_interfaces(&self, class_name: &str, interfaces: &[String]) -> Result<(), String> {
+        for iface_name in interfaces {
+            let iface = self.interfaces.get(iface_name).cloned().ok_or_else(|| {
+                format!("[Fatal Error] Interface '{}' tidak ditemukan", iface_name)
+            })?;
+            for sig in &iface.methods {
+                let (_, m) = self
+                    .find_method_in_hierarchy(class_name, &sig.name)
+                    .ok_or_else(|| {
+                        format!(
+                            "[Fatal Error] Class '{}' harus mengimplementasikan method '{}::{}()'",
+                            class_name, iface_name, sig.name
+                        )
+                    })?;
+                if m.params.len() < sig.params.len() {
+                    return Err(format!(
+                        "[Fatal Error] Method '{}::{}()' memiliki parameter lebih sedikit dari interface '{}'",
+                        class_name, sig.name, iface_name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_exception_types(&self, exc_val: &Value, expected_types: &[String]) -> bool {
+        let actual_class = match exc_val {
+            Value::Object(obj_rc) => obj_rc.borrow().class_name.clone(),
+            _ => return false,
+        };
+
+        let mut cursor = Some(actual_class);
+        while let Some(curr) = cursor {
+            if expected_types.iter().any(|t| t == &curr) {
+                return true;
+            }
+            cursor = self.classes.get(&curr).and_then(|d| d.parent.clone());
+        }
+        false
+    }
+
+    fn format_uncaught_exception(&self, exc_val: &Value) -> String {
+        if let Value::Object(obj_rc) = exc_val {
+            let b = obj_rc.borrow();
+            let msg = b
+                .properties
+                .get("message")
+                .map(|v| v.to_radr_string())
+                .unwrap_or_default();
+            return format!("[Uncaught {}] {}", b.class_name, msg);
+        }
+        format!("[Uncaught Exception] {}", exc_val.to_radr_string())
+    }
+
+    // --- Helper JSON Conversion ---
+
+    fn radr_to_json(val: &Value) -> serde_json::Value {
+        match val {
+            Value::Null => serde_json::Value::Null,
+            Value::Bool(b) => serde_json::Value::Bool(*b),
+            Value::Int(i) => serde_json::json!(i),
+            Value::Float(f) => serde_json::json!(f),
+            Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Array(arr) => {
+                let is_list = arr
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (k, _))| k == &ArrayKey::Int(i as i64));
+
+                if is_list {
+                    let list: Vec<serde_json::Value> = arr
+                        .entries
+                        .iter()
+                        .map(|(_, v)| Self::radr_to_json(v))
+                        .collect();
+                    serde_json::Value::Array(list)
+                } else {
+                    let mut map = serde_json::Map::new();
+                    for (k, v) in &arr.entries {
+                        map.insert(k.to_string(), Self::radr_to_json(v));
+                    }
+                    serde_json::Value::Object(map)
+                }
+            }
+            Value::Object(obj_rc) => {
+                let borrowed = obj_rc.borrow();
+                let mut map = serde_json::Map::new();
+                for (k, v) in &borrowed.properties {
+                    map.insert(k.clone(), Self::radr_to_json(v));
+                }
+                serde_json::Value::Object(map)
+            }
+            Value::EnumCase(ec) => match &ec.backed_value {
+                Some(inner) => Self::radr_to_json(inner),
+                None => serde_json::Value::String(ec.case_name.clone()),
+            },
+            Value::DbConn(_) | Value::UserFunction { .. } | Value::ArrowFn { .. } => {
+                serde_json::Value::Null
+            }
+        }
+    }
+
+    fn json_to_radr(val: serde_json::Value) -> Value {
+        match val {
+            serde_json::Value::Null => Value::Null,
+            serde_json::Value::Bool(b) => Value::Bool(b),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Value::Int(i)
+                } else {
+                    Value::Float(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            serde_json::Value::String(s) => Value::String(s),
+            serde_json::Value::Array(items) => {
+                let mut arr = RadrArray::new();
+                for item in items {
+                    arr.push(Self::json_to_radr(item));
+                }
+                Value::Array(arr)
+            }
+            serde_json::Value::Object(map) => {
+                let mut arr = RadrArray::new();
+                for (k, v) in map {
+                    arr.set(ArrayKey::Str(k), Self::json_to_radr(v));
+                }
+                Value::Array(arr)
+            }
+        }
+    }
+
+    // --- Helper Database ---
+
+    fn extract_db_id(val: &Value) -> Result<i64, String> {
+        match val {
+            Value::DbConn(id) => Ok(*id),
+            _ => Err("[Runtime Error] Argumen pertama harus berupa koneksi database dari db_connect()".to_string()),
+        }
+    }
+
+    fn extract_sql_params(param_arg: Option<&Value>) -> Result<Vec<SqlValue>, String> {
+        let Some(val) = param_arg else {
+            return Ok(Vec::new());
+        };
+
+        let arr = match val {
+            Value::Array(a) => a,
+            _ => return Err("[Runtime Error] Parameter SQL ke-3 harus berupa array".to_string()),
+        };
+
+        let mut sql_params = Vec::with_capacity(arr.entries.len());
+        for (_, item) in &arr.entries {
+            let converted = match item {
+                Value::Int(i) => SqlValue::Integer(*i),
+                Value::Float(f) => SqlValue::Real(*f),
+                Value::String(s) => SqlValue::Text(s.clone()),
+                Value::Bool(b) => SqlValue::Integer(if *b { 1 } else { 0 }),
+                Value::Null => SqlValue::Null,
+                _ => return Err("[Runtime Error] Tipe data parameter SQL tidak didukung".to_string()),
+            };
+            sql_params.push(converted);
+        }
+        Ok(sql_params)
+    }
+
+    // --- Manajemen Variabel & Assignment ---
+
+    fn current_scope(&self) -> &HashMap<String, Value> {
+        self.scopes.last().expect("Scope stack kosong")
+    }
+
+    fn current_scope_mut(&mut self) -> &mut HashMap<String, Value> {
+        self.scopes.last_mut().expect("Scope stack kosong")
+    }
+
+    fn get_var(&self, name: &str) -> Result<Value, String> {
+        self.current_scope()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("[Runtime Error] Variabel '${}' belum didefinisikan", name))
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) {
+        self.current_scope_mut().insert(name.to_string(), value);
+    }
+
+    fn assign_target(&mut self, target: &Expr, value: Value) -> Result<(), String> {
+        match target {
+            Expr::Variable(name) => {
+                self.set_var(name, value);
+                Ok(())
+            }
+            Expr::MemberAccess { object, member } => {
+                let obj_val = self.eval_expr(object)?;
+                match obj_val {
+                    Value::Object(obj_rc) => {
+                        obj_rc.borrow_mut().properties.insert(member.clone(), value);
+                        Ok(())
+                    }
+                    _ => Err("[Runtime Error] Tidak bisa mengisi properti pada tipe bukan object".to_string()),
+                }
+            }
+            Expr::StaticAccess { class_name, member } => {
+                let target_class = self.resolve_class_keyword(class_name)?;
+                self.set_static_prop(&target_class, member, value)
+            }
+            Expr::IndexAccess { .. } => {
+                let mut indices = Vec::new();
+                let mut current = target;
+                while let Expr::IndexAccess { target: inner, index } = current {
+                    let key_opt = match index {
+                        Some(idx_expr) => Some(self.eval_expr(idx_expr)?.to_array_key()?),
+                        None => None,
+                    };
+                    indices.push(key_opt);
+                    current = inner;
+                }
+                indices.reverse();
+
+                let root_name = match current {
+                    Expr::Variable(name) => name.clone(),
+                    _ => return Err("[Runtime Error] Target assignment array tidak valid".to_string()),
+                };
+
+                let mut root_val = self
+                    .current_scope()
+                    .get(&root_name)
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(RadrArray::new()));
+
+                Self::write_nested_index(&mut root_val, &indices, value)?;
+                self.set_var(&root_name, root_val);
+                Ok(())
+            }
+            _ => Err("[Runtime Error] Target assignment tidak valid".to_string()),
+        }
+    }
+
+    fn write_nested_index(
+        current_val: &mut Value,
+        indices: &[Option<ArrayKey>],
+        new_value: Value,
+    ) -> Result<(), String> {
+        if indices.is_empty() {
+            *current_val = new_value;
+            return Ok(());
+        }
+
+        let arr = match current_val {
+            Value::Array(a) => a,
+            _ => return Err("[Runtime Error] Mencoba mengisi indeks pada nilai bukan array".to_string()),
+        };
+
+        let (first, rest) = indices.split_first().unwrap();
+
+        if rest.is_empty() {
+            match first {
+                Some(key) => arr.set(key.clone(), new_value),
+                None => arr.push(new_value),
+            }
+            return Ok(());
+        }
+
+        let key = first
+            .as_ref()
+            .ok_or("[Runtime Error] Tidak bisa memakai '[]' di tengah rantai indeks")?;
+
+        if arr.get(key).is_none() {
+            arr.set(key.clone(), Value::Array(RadrArray::new()));
+        }
+
+        let next_val = arr
+            .entries
+            .iter_mut()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+            .unwrap();
+
+        Self::write_nested_index(next_val, rest, new_value)
+    }
+
+    // --- Helper Operasi Aritmatika & Perbandingan ---
+
+    fn numeric_op<FI, FF>(&self, l: &Value, r: &Value, int_op: FI, float_op: FF) -> Result<Value, String>
+    where
+        FI: Fn(i64, i64) -> i64,
+        FF: Fn(f64, f64) -> f64,
+    {
+        match (l, r) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Int(int_op(*a, *b))),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Float(float_op(*a, *b))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Float(float_op(*a as f64, *b))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Float(float_op(*a, *b as f64))),
+            _ => Err("[Runtime Error] Operasi aritmatika membutuhkan tipe numerik".to_string()),
+        }
+    }
+
+    fn compare_op<FI, FF>(&self, l: &Value, r: &Value, int_cmp: FI, float_cmp: FF) -> Result<Value, String>
+    where
+        FI: Fn(i64, i64) -> bool,
+        FF: Fn(f64, f64) -> bool,
+    {
+        match (l, r) {
+            (Value::Int(a), Value::Int(b)) => Ok(Value::Bool(int_cmp(*a, *b))),
+            (Value::Float(a), Value::Float(b)) => Ok(Value::Bool(float_cmp(*a, *b))),
+            (Value::Int(a), Value::Float(b)) => Ok(Value::Bool(float_cmp(*a as f64, *b))),
+            (Value::Float(a), Value::Int(b)) => Ok(Value::Bool(float_cmp(*a, *b as f64))),
+            (Value::String(a), Value::String(b)) => {
+                Ok(Value::Bool(a.cmp(b) == std::cmp::Ordering::Less))
+            }
+            _ => Err("[Runtime Error] Tipe data tidak dapat dibandingkan".to_string()),
+        }
+    }
+
+    fn is_zero(&self, val: &Value) -> bool {
+        match val {
+            Value::Int(0) => true,
+            Value::Float(f) => *f == 0.0,
+            _ => false,
+        }
+    }
+
+    fn is_strict_equal(&self, l: &Value, r: &Value) -> bool {
+        match (l, r) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Null, Value::Null) => true,
+            (Value::Array(a), Value::Array(b)) => a == b,
+            (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+            (Value::EnumCase(a), Value::EnumCase(b)) => {
+                a.enum_name == b.enum_name && a.case_name == b.case_name
+            }
+            _ => false,
+        }
+    }
+
+    fn is_loose_equal(&self, l: &Value, r: &Value) -> bool {
+        if self.is_strict_equal(l, r) {
+            return true;
+        }
+        match (l, r) {
+            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
+            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::String(b)) | (Value::String(b), Value::Int(a)) => {
+                b.parse::<i64>().map(|parsed| parsed == *a).unwrap_or(false)
+            }
+            (Value::Bool(b), other) | (other, Value::Bool(b)) => *b == other.is_truthy(),
+            (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
+            _ => false,
+        }
+    }
+}
