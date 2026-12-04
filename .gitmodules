@@ -1,3 +1,3 @@
 [submodule "docs"]
 	path = docs
-	url = git@github.com:radyklabs/radrust-development-docs.git
+	url = https://github.com/radyklabs/radrust-development-docs.git
