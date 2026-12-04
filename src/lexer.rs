@@ -50,6 +50,8 @@ pub enum TokenKind {
     Finally,
     Throw,
     Pipe, // | (untuk union catch)
+    Isset,
+    Empty,
 
     // Operator & Simbol
     Assign,       // =
@@ -348,6 +350,8 @@ impl Lexer {
             "catch" => TokenKind::Catch,
             "finally" => TokenKind::Finally,
             "throw" => TokenKind::Throw,
+            "isset" => TokenKind::Isset,
+            "empty" => TokenKind::Empty,
             _ => TokenKind::Identifier(word),
         }
     }

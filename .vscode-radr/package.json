@@ -1,0 +1,34 @@
+{
+  "name": "radr-language",
+  "displayName": "Radr Language Support",
+  "description": "Syntax highlighting and language support for .radr files",
+  "version": "0.1.0",
+  "publisher": "rahendz",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "radr",
+        "aliases": ["Radr", "radr"],
+        "extensions": [".radr"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "radr",
+        "scopeName": "text.html.radr",
+        "path": "./syntaxes/radr.tmLanguage.json",
+        "embeddedLanguages": {
+          "source.php": "php",
+          "text.html.basic": "html"
+        }
+      }
+    ]
+  }
+}

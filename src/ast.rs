@@ -208,4 +208,6 @@ pub enum Expr {
         method: String,
         args: Vec<Expr>,
     },
+    Isset(Vec<Expr>),
+    Empty(Box<Expr>),
 }

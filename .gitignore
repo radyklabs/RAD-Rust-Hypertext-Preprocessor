@@ -1,1 +1,8 @@
+# Build artifacts
 /target
+
+# Runtime data / local databases
+/katalog.db
+
+# Scratch output
+/audit_radr.txt

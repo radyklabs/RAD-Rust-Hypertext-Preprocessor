@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Radr",
+  "scopeName": "text.html.radr",
+  "patterns": [
+    {
+      "include": "#radr-code-block"
+    },
+    {
+      "include": "text.html.basic"
+    }
+  ],
+  "repository": {
+    "radr-code-block": {
+      "begin": "<\\?radr(?=\\s|$)",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.begin.php"
+        }
+      },
+      "end": "\\?>",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.end.php"
+        }
+      },
+      "contentName": "meta.embedded.block.php",
+      "patterns": [
+        {
+          "include": "#radr-extra-keywords"
+        },
+        {
+          "include": "source.php"
+        }
+      ]
+    },
+    "radr-extra-keywords": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.radr",
+          "match": "\\b(db_connect|db_exec|db_query|db_last_insert_id|json_validate|array_is_list|array_find|array_any|array_all|array_first|array_last)\\b"
+        }
+      ]
+    }
+  }
+}

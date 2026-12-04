@@ -41,3 +41,42 @@ Source Code (.radr)
        ├──► CLI Standard Output
        ├──► HTTP Responses + Superglobals ($_GET, $_POST, $_SERVER)
        └──► Embedded SQLite Engine (rusqlite)
+```
+
+## Prerequisites
+
+- [Rust toolchain](https://rustup.rs/) with edition 2024 support (stable, current release).
+- Windows is the primary target; the desktop mode additionally needs WebView2 (bundled with Windows 10/11).
+
+## Quick start
+
+```powershell
+# Build
+cargo build --release
+
+# Run a script
+.\target\release\radr.exe path\to\script.radr
+
+# Start the development HTTP server (serves public/ and index.radr by default)
+.\target\release\radr.exe serve
+```
+
+Expected result: the script output appears in the terminal, or the server listens on the configured port (see `settings.json`).
+
+## Documentation
+
+| Document | Purpose |
+| --- | --- |
+| [docs/INSTRUCTIONS.md](./docs/INSTRUCTIONS.md) | Project rules, source map, and implementation patterns |
+| [docs/ROADMAP.md](./docs/ROADMAP.md) | Future direction (Now / Next / Later) |
+| [docs/SUPPORTED_FEATURES.md](./docs/SUPPORTED_FEATURES.md) | Verified current capabilities |
+| [AGENTS.md](./AGENTS.md) | Instructions for AI contributors |
+| [.docs/](./.docs/) | Documentation standards and templates |
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
+
+## Support
+
+Report bugs and feature requests via the repository issue tracker.

@@ -889,6 +889,28 @@ impl Parser {
                     Ok(Expr::Die(None))
                 }
             }
+            TokenKind::Isset => {
+                self.advance();
+                self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'isset'")?;
+                let mut args = Vec::new();
+                if !self.check(&TokenKind::RParen) {
+                    loop {
+                        args.push(self.parse_expression()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen isset")?;
+                Ok(Expr::Isset(args))
+            }
+            TokenKind::Empty => {
+                self.advance();
+                self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'empty'")?;
+                let target = self.parse_expression()?;
+                self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen empty")?;
+                Ok(Expr::Empty(Box::new(target)))
+            }
             _ => Err(format!(
                 "[Parser Error] Baris {}: Token tidak terduga {:?}",
                 token.line, token.kind

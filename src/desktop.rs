@@ -150,21 +150,21 @@ pub fn launch_desktop(cfg: &DesktopConfig) -> Result<(), String> {
                 }
             }
             Event::UserEvent(UserEvent::Close) => {
-                webview_opt = None;
-                window_opt = None;
+                webview_opt.take();
+                window_opt.take();
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                webview_opt = None;
-                window_opt = None;
+                webview_opt.take();
+                window_opt.take();
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
-                webview_opt = None;
-                window_opt = None;
+                webview_opt.take();
+                window_opt.take();
             }
             _ => (),
         }
