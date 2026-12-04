@@ -6,3 +6,6 @@
 
 # Scratch output
 /audit_radr.txt
+
+/public/*
+!/public/index.radr

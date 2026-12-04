@@ -1,8 +1,0 @@
-<?radr
-$db = db_connect("katalog.db");
-db_exec($db, "CREATE TABLE IF NOT EXISTS menu (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    nama TEXT NOT NULL,
-    harga INTEGER NOT NULL
-)");
-return $db;
