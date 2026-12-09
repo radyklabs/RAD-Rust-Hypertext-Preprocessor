@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/rust-1.85+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg?style=flat-square&logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/)
-[![Status](https://img.shields.io/badge/status-phase%201%20in%20progress-blue?style=flat-square)](docs/ROADMAP.md)
+[![Status](https://img.shields.io/badge/status-phase%201%20in%20progress-blue?style=flat-square)](#-project-status)
 [![GitHub Stars](https://img.shields.io/github/stars/radyklabs/RADRust?style=flat-square&logo=github)](https://github.com/radyklabs/RADRust/stargazers)
 [![GitHub Issues](https://img.shields.io/github/issues/radyklabs/RADRust?style=flat-square&logo=github)](https://github.com/radyklabs/RADRust/issues)
 
@@ -20,10 +20,10 @@
 | Category | Features |
 |----------|----------|
 | **Templating** | First-class HTML templating with `<?radr ... ?>` code blocks, mixed HTML mode |
-| **HTTP Server** | Built-in zero-config dev server (`radr serve`) with static assets, routing, superglobals |
-| **Database** | Zero-dependency embedded SQLite via `rusqlite` with prepared statements |
-| **Syntax** | Modern PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=` |
-| **OOP** | Classes, inheritance, interfaces, traits, enums, visibility, magic methods |
+| **HTTP Server** | Built-in zero-config dev server (`radr serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_SERVER` |
+| **Database** | Embedded SQLite via `rusqlite` with parameterized queries (`db_exec`, `db_query`) |
+| **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof` |
+| **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions |
 | **Distribution** | Single native binary via `cargo build --release` — zero runtime dependencies |
 
 ---
@@ -70,9 +70,6 @@ Source Code (.radr)
 git clone https://github.com/radyklabs/RADRust.git
 cd RADRust
 cargo build --release
-
-# Verify installation
-.\target\release\radr.exe --version
 ```
 
 ### Usage
@@ -80,6 +77,9 @@ cargo build --release
 ```powershell
 # Run a script
 .\target\release\radr.exe path\to\script.radr
+
+# Run the test suite
+Get-ChildItem tests\*.radr | ForEach-Object { .\target\release\radr.exe $_.FullName }
 
 # Start development HTTP server (serves public/ and index.radr by default)
 .\target\release\radr.exe serve
@@ -94,17 +94,21 @@ cargo build --release
 
 ### Basic Syntax
 
+Verified example — every construct below runs on the current build:
+
 ```radr
 <?radr
 // PHP 8.1+ match expression (strict ===)
+$code = 200;
 $status = match ($code) {
     200, 201 => 'success',
     404 => 'not found',
     default => 'error'
 };
 
-// Arrow functions
+// Arrow functions (invoke via call_user_func; $fn() call syntax is not available yet)
 $double = fn($x) => $x * 2;
+$answer = call_user_func($double, 21); // 42
 
 // Enums (Pure & Backed)
 enum Status: string {
@@ -112,19 +116,20 @@ enum Status: string {
     case Active = 'active';
     case Archived = 'archived';
 }
+$state = Status::Active->value; // "active"
 
 // Traits
 trait Loggable {
-    public function log(string $msg): void {
-        echo "[$this->name] $msg\n";
+    public function log($msg) {
+        echo "[" . $this->name . "] " . $msg . "\n";
     }
 }
 
 class User {
     use Loggable;
-    public string $name;
-    
-    public function __construct(string $name) {
+    public $name;
+
+    public function __construct($name) {
         $this->name = $name;
     }
 }
@@ -139,6 +144,8 @@ try {
 ?>
 ```
 
+> Not yet available (planned; see [Project Status](#-project-status)): string interpolation (`"$name"` — use concatenation with `.`), variable function calls (`$fn()`), typed properties (`public string $x`), parameter/return type hints, multi-line `function () use (...)` closures.
+
 ### Built-in Superglobals
 
 | Variable | Description |
@@ -147,39 +154,41 @@ try {
 | `$_POST` | Form/JSON payload |
 | `$_REQUEST` | Combined GET + POST |
 | `$_SERVER` | Server info + `RAW_BODY` |
-| `$_COOKIE` | HTTP cookies |
-| `$_SESSION` | Session data (after `session_start()`) |
-| `$_FILES` | File uploads |
-| `$_ENV` | Environment variables |
+
+Planned (Phase 2, not implemented yet): `$_COOKIE`, `$_SESSION`, `$_FILES`, `$_ENV`.
 
 ### Database (SQLite)
 
 ```radr
 <?radr
-$db = db_connect("sqlite:app.db");
+$db = db_connect("app.db");
 
-// Prepared statements (SQL injection safe)
-$stmt = $db->prepare("INSERT INTO users (name, email) VALUES (?, ?)");
-$stmt->execute(["Alice", "alice@example.com"]);
+// Parameterized queries (SQL injection safe)
+db_exec($db, "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)");
+db_exec($db, "INSERT INTO users (name, email) VALUES (?, ?)", ["Alice", "alice@example.com"]);
 
-$users = db_query($db, "SELECT * FROM users WHERE active = 1");
+$users = db_query($db, "SELECT * FROM users WHERE name = ?", ["Alice"]);
 foreach ($users as $user) {
-    echo $user['name'] . "\n";
+    echo $user['name'] . " <" . $user['email'] . ">\n";
 }
+
+echo "last id: " . db_last_insert_id($db) . "\n";
 ?>
 ```
+
+Available DB builtins: `db_connect`, `db_exec`, `db_query`, `db_last_insert_id`.
 
 ---
 
 ## 📚 Documentation
 
-| Document | Description |
+This README is the public documentation. Additional development documents — detailed roadmap, verified feature reference, and contributor instructions — live in a private companion repository available to project maintainers.
+
+| Public resource | Description |
 |----------|-------------|
-| [INSTRUCTIONS.md](docs/INSTRUCTIONS.md) | Project rules, source map, implementation patterns |
-| [ROADMAP.md](docs/ROADMAP.md) | Future direction (Now / Next / Later) |
-| [SUPPORTED_FEATURES.md](docs/SUPPORTED_FEATURES.md) | Verified current capabilities |
-| [GUIDANCE.md](docs/GUIDANCE.md) | General project guidance |
 | [AGENTS.md](AGENTS.md) | Instructions for AI contributors |
+| [tests/](tests) | Executable `.radr` feature tests |
+| [Roadmap](#-project-status) | Phase status summary (this page) |
 
 ---
 
@@ -203,32 +212,33 @@ src/
 ### Commands
 
 ```powershell
-# Check compilation
+# Check compilation (zero warnings required)
 cargo check
 
-# Run tests
-cargo test
+# Lint (must pass)
+cargo clippy -- -D warnings
 
 # Build release binary
 cargo build --release
 
+# Run the .radr test suite
+Get-ChildItem tests\*.radr | ForEach-Object { .\target\release\radr.exe $_.FullName }
+
 # Format code
 cargo fmt
-
-# Lint
-cargo clippy -- -D warnings
 ```
 
 ### Configuration
 
-Create `settings.json` in working directory or beside `radr.exe`:
+Create `settings.json` in the working directory or beside `radr.exe`:
 
 ```json
 {
+  "mode": "serve",
   "server": {
     "host": "127.0.0.1",
     "port": 8080,
-    "document_root": "public"
+    "root": "public"
   },
   "desktop": {
     "width": 1200,
@@ -244,8 +254,8 @@ Create `settings.json` in working directory or beside `radr.exe`:
 
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feat/amazing-feature`)
-3. Follow the [INSTRUCTIONS.md](docs/INSTRUCTIONS.md) patterns
-4. Run `cargo check` and `cargo test` before committing
+3. Follow the existing patterns in `src/` (pipeline: `lexer` → `ast` → `parser` → `interpreter`)
+4. Run `cargo check`, `cargo clippy -- -D warnings`, and the `.radr` test suite before committing
 5. Submit a Pull Request
 
 ### Code Style
@@ -261,21 +271,21 @@ Create `settings.json` in working directory or beside `radr.exe`:
 
 | Phase | Status | Description |
 |-------|--------|-------------|
-| **Phase 1** | ✅ Complete | Operators, control flow, basic OOP |
-| **Phase 2** | 🚧 In Progress | Professional stdlib expansion |
+| **Phase 1** | 🚧 In Progress | Operators done (`??`, `??=`, `?:`, `<=>`, `**`, compound assign, `instanceof`, casts, `@`); statements pending (`for`, `switch`, `break`, `unset`, `global`, variadic params) |
+| **Phase 2** | 📋 Planned | Professional stdlib expansion |
 | **Phase 3** | 📋 Planned | Type system, modifiers, magic methods |
 | **Phase 4** | 📋 Planned | Namespaces, autoloading, PSR-4 |
 
-See [ROADMAP.md](docs/ROADMAP.md) for detailed milestones.
+See the [Project Status](#-project-status) table above for phase milestones.
 
 ---
 
 ## 🔒 Security
 
-- **No `eval`/`exec`**: Code execution is sandboxed to the interpreter
-- **Prepared statements**: SQLite API prevents SQL injection by default
-- **Memory safety**: Rust ownership model eliminates buffer overflows, use-after-free
-- **Single binary**: No supply-chain attacks via external runtime dependencies
+- **No `eval`/`exec`**: scripts run in the tree-walk interpreter; no OS command execution
+- **Parameterized SQL**: `db_exec`/`db_query` bind parameters via `rusqlite`, preventing SQL injection
+- **Path traversal guards**: the HTTP server resolves request paths against the document root
+- **Memory safety**: Rust ownership model prevents buffer overflows and use-after-free
 
 Report vulnerabilities via [GitHub Security Advisories](https://github.com/radyklabs/RADRust/security/advisories/new).
 
@@ -291,7 +301,6 @@ MIT License — see [LICENSE](LICENSE) for details.
 
 - Inspired by PHP's developer experience
 - Built with [Rust](https://www.rust-lang.org/), [rusqlite](https://github.com/rusqlite/rusqlite), [tao](https://github.com/tauri-apps/tao), [wry](https://github.com/tauri-apps/wry)
-- Logo/icon by [contributors](https://github.com/radyklabs/RADRust/graphs/contributors)
 
 ---
 
