@@ -533,7 +533,7 @@ impl Lexer {
             }
 
             // Interpolasi hanya berlaku untuk string double-quote: `$` diikuti
-            // identifier (variabel).
+            // identifier (variabel) atau `{` (ekspresi).
             if quote == '"' && c == '$' {
                 let next = self.peek();
                 if next.is_some_and(|n| Self::is_ident_start(n)) {
@@ -553,6 +553,35 @@ impl Lexer {
                         }
                     }
                     parts.push(name);
+                    continue;
+                } else if next == Some('{') {
+                    // Simpan literal saat ini
+                    if !current_literal.is_empty() {
+                        parts.push(current_literal);
+                        current_literal = String::new();
+                    }
+                    // Baca ekspresi di dalam `${...}`
+                    self.advance(); // consume '{'
+                    let mut expr = String::new();
+                    let mut depth = 1;
+                    while let Some(c) = self.advance() {
+                        if c == '{' {
+                            depth += 1;
+                        } else if c == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        expr.push(c);
+                    }
+                    if depth != 0 {
+                        return Err(format!(
+                            "[Lexer Error] Baris {}: Interpolasi '{{ }}' belum ditutup",
+                            self.line
+                        ));
+                    }
+                    parts.push(format!("${{EXPR:{}}}", expr));
                     continue;
                 }
                 current_literal.push('$');

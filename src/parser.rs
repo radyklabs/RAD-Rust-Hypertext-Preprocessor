@@ -517,7 +517,7 @@ impl Parser {
     /// Rakit string interpolasi dari token `InterpolatedString` (placeholder
     /// sederhana dari lexer) menjadi `Expr::InterpolatedString`.
     fn parse_interpolated_string(&mut self, raw: String) -> Result<Expr, String> {
-        // `raw` berisi string dengan placeholder `$var`.
+        // `raw` berisi string dengan placeholder `$var` dan `${EXPR:...}`.
         // Parser merakit `InterpolatedString` dari placeholder.
         let mut parts: Vec<Expr> = Vec::new();
         let mut i = 0;
@@ -525,20 +525,47 @@ impl Parser {
 
         while i < raw.len() {
             let c = raw.as_bytes()[i] as char;
-            if c == '$' && i + 1 < raw.len() && crate::lexer::Lexer::is_ident_start(raw.as_bytes()[i + 1] as char) {
-                // Interpolasi: `$var`
-                if !current_literal.is_empty() {
-                    parts.push(Expr::Literal(Literal::String(current_literal)));
-                    current_literal = String::new();
-                }
-                i += 1; // skip `$`
-                let start = i;
-                while i < raw.len() && crate::lexer::Lexer::is_ident_continue(raw.as_bytes()[i] as char) {
+            if c == '$' && i + 1 < raw.len() {
+                let next = raw.as_bytes()[i + 1] as char;
+                if crate::lexer::Lexer::is_ident_start(next) {
+                    // Interpolasi: `$var`
+                    if !current_literal.is_empty() {
+                        parts.push(Expr::Literal(Literal::String(current_literal)));
+                        current_literal = String::new();
+                    }
+                    i += 1; // skip `$`
+                    let start = i;
+                    while i < raw.len() && crate::lexer::Lexer::is_ident_continue(raw.as_bytes()[i] as char) {
+                        i += 1;
+                    }
+                    let var_name = raw[start..i].to_string();
+                    if !var_name.is_empty() {
+                        parts.push(Expr::Variable(var_name));
+                    }
+                } else if next == '{' {
+                    // Interpolasi: `${EXPR:...}`
+                    if !current_literal.is_empty() {
+                        parts.push(Expr::Literal(Literal::String(current_literal)));
+                        current_literal = String::new();
+                    }
+                    i += 2; // skip `${`
+                    let start = i;
+                    while i < raw.len() && raw.as_bytes()[i] as char != '}' {
+                        i += 1;
+                    }
+                    let expr_str = raw[start..i].to_string();
+                    if expr_str.starts_with("EXPR:") {
+                        let expr_content = expr_str[5..].to_string();
+                        if !expr_content.is_empty() {
+                            // Parse ekspresi interpolasi
+                            let expr = self.parse_expression_from_string(&expr_content)?;
+                            parts.push(expr);
+                        }
+                    }
+                    i += 1; // skip `}`
+                } else {
+                    current_literal.push(c);
                     i += 1;
-                }
-                let var_name = raw[start..i].to_string();
-                if !var_name.is_empty() {
-                    parts.push(Expr::Variable(var_name));
                 }
             } else {
                 current_literal.push(c);
@@ -557,6 +584,54 @@ impl Parser {
         }
 
         Ok(Expr::InterpolatedString(parts))
+    }
+
+    /// Parse ekspresi dari string (untuk interpolasi).
+    /// Preprocess: tambahkan `$` ke identifier bare (bukan keyword).
+    fn parse_expression_from_string(&mut self, s: &str) -> Result<Expr, String> {
+        let processed = Self::preprocess_interpolation_expr(s);
+        let mut lexer = crate::lexer::Lexer::new(&processed);
+        lexer.in_code = true;
+        let tokens = lexer.tokenize()?;
+        let mut parser = crate::parser::Parser::new(tokens);
+        parser.parse_expression()
+    }
+
+    /// Tambahkan `$` ke identifier bare di ekspresi interpolasi.
+    fn preprocess_interpolation_expr(s: &str) -> String {
+        let keywords = [
+            "if", "else", "elseif", "while", "for", "foreach", "do", "switch",
+            "case", "default", "break", "continue", "return", "function", "fn",
+            "class", "interface", "trait", "enum", "extends", "implements",
+            "use", "new", "echo", "isset", "empty", "instanceof", "const",
+            "global", "static", "public", "private", "protected", "abstract",
+            "final", "try", "catch", "finally", "throw", "include", "include_once",
+            "require", "require_once", "die", "exit", "true", "false", "null",
+            "and", "or", "xor", "not", "as", "yield", "from", "clone", "print",
+        ];
+        let mut out = String::with_capacity(s.len() * 2);
+        let mut i = 0;
+        let bytes = s.as_bytes();
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &s[start..i];
+                if keywords.contains(&ident) {
+                    out.push_str(ident);
+                } else {
+                    out.push('$');
+                    out.push_str(ident);
+                }
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        out
     }
 
     fn parse_expression(&mut self) -> Result<Expr, String> {
