@@ -1,5 +1,6 @@
 use crate::ast::{
-    BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, PropertyDecl, Stmt, UnaryOp,
+    BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, Param,
+    PropertyDecl, Stmt, UnaryOp,
 };
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -17,6 +18,8 @@ enum ControlFlow {
     Return(Value),
     Throw(Value),
     Exit,
+    Break(u32),
+    Continue(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -54,6 +57,10 @@ pub struct Interpreter {
     traits: HashMap<String, TraitDef>,
     enums: HashMap<String, EnumDef>,
     static_props: HashMap<(String, String), Value>,
+    class_constants: HashMap<(String, String), Value>,
+    global_constants: HashMap<String, Value>,
+    /// Nama variabel yang di-`global`-kan pada frame fungsi saat ini.
+    global_bindings: Vec<HashSet<String>>,
     class_stack: Vec<String>,
     db_connections: HashMap<i64, Connection>,
     next_db_id: i64,
@@ -65,9 +72,19 @@ pub struct Interpreter {
     pub output: String,
 }
 
+fn plain_params(names: &[&str]) -> Vec<Param> {
+    names
+        .iter()
+        .map(|n| Param {
+            name: n.to_string(),
+            default: None,
+            variadic: false,
+        })
+        .collect()
+}
+
 impl Interpreter {
-    pub fn new() -> Self {
-        let mut interp = Self {
+    pub fn new() -> Self {        let mut interp = Self {
             scopes: vec![HashMap::new()],
             functions: HashMap::new(),
             classes: HashMap::new(),
@@ -75,6 +92,9 @@ impl Interpreter {
             traits: HashMap::new(),
             enums: HashMap::new(),
             static_props: HashMap::new(),
+            class_constants: HashMap::new(),
+            global_constants: HashMap::new(),
+            global_bindings: Vec::new(),
             class_stack: Vec::new(),
             db_connections: HashMap::new(),
             next_db_id: 1,
@@ -96,7 +116,7 @@ impl Interpreter {
             MethodDecl {
                 name: "__construct".to_string(),
                 is_static: false,
-                params: vec!["message".to_string(), "code".to_string()],
+                params: plain_params(&["message", "code"]),
                 body: vec![
                     Stmt::ExprEval(Expr::Assign {
                         target: Box::new(Expr::MemberAccess {
@@ -196,6 +216,9 @@ impl Interpreter {
                 ControlFlow::Throw(exc) => {
                     return Err(self.format_uncaught_exception(&exc));
                 }
+                ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                    return Err("[Runtime Error] 'break'/'continue' di luar loop".to_string());
+                }
                 ControlFlow::None => {}
             }
         }
@@ -294,11 +317,143 @@ impl Interpreter {
                         break;
                     }
                     match self.execute_block(body)? {
-                        ControlFlow::Return(val) => return Ok(ControlFlow::Return(val)),
-                        ControlFlow::Throw(exc) => return Ok(ControlFlow::Throw(exc)),
-                        ControlFlow::Exit => return Ok(ControlFlow::Exit),
                         ControlFlow::None => {}
+                        ControlFlow::Continue(1) => {}
+                        ControlFlow::Break(1) => break,
+                        ControlFlow::Break(n) => return Ok(ControlFlow::Break(n - 1)),
+                        ControlFlow::Continue(n) => return Ok(ControlFlow::Continue(n - 1)),
+                        other => return Ok(other),
                     }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::DoWhile { body, condition } => {
+                loop {
+                    match self.execute_block(body)? {
+                        ControlFlow::None => {}
+                        ControlFlow::Continue(1) => {}
+                        ControlFlow::Break(1) => break,
+                        ControlFlow::Break(n) => return Ok(ControlFlow::Break(n - 1)),
+                        ControlFlow::Continue(n) => return Ok(ControlFlow::Continue(n - 1)),
+                        other => return Ok(other),
+                    }
+                    let cond_val = match self.eval_expr(condition) {
+                        Ok(v) => v,
+                        Err(e) if e == "__RADR_THROW__" => {
+                            let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                            return Ok(ControlFlow::Throw(exc));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if !cond_val.is_truthy() {
+                        break;
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::For {
+                init,
+                condition,
+                update,
+                body,
+            } => {
+                for e in init {
+                    self.eval_expr(e)?;
+                }
+                loop {
+                    if let Some(cond) = condition {
+                        let cond_val = match self.eval_expr(cond) {
+                            Ok(v) => v,
+                            Err(e) if e == "__RADR_THROW__" => {
+                                let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                                return Ok(ControlFlow::Throw(exc));
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if !cond_val.is_truthy() {
+                            break;
+                        }
+                    }
+                    match self.execute_block(body)? {
+                        ControlFlow::None => {}
+                        ControlFlow::Continue(1) => {}
+                        ControlFlow::Break(1) => break,
+                        ControlFlow::Break(n) => return Ok(ControlFlow::Break(n - 1)),
+                        ControlFlow::Continue(n) => return Ok(ControlFlow::Continue(n - 1)),
+                        other => return Ok(other),
+                    }
+                    for e in update {
+                        self.eval_expr(e)?;
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::Switch { subject, cases } => {
+                let subject_val = match self.eval_expr(subject) {
+                    Ok(v) => v,
+                    Err(e) if e == "__RADR_THROW__" => {
+                        let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                        return Ok(ControlFlow::Throw(exc));
+                    }
+                    Err(e) => return Err(e),
+                };
+
+                let mut matched = false;
+                for case in cases {
+                    if !matched
+                        && let Some(patterns) = case.patterns.as_ref()
+                    {
+                        let mut hit = false;
+                        for pat in patterns {
+                            let pat_val = match self.eval_expr(pat) {
+                                Ok(v) => v,
+                                Err(e) if e == "__RADR_THROW__" => {
+                                    let exc =
+                                        self.pending_exception.take().unwrap_or(Value::Null);
+                                    return Ok(ControlFlow::Throw(exc));
+                                }
+                                Err(e) => return Err(e),
+                            };
+                            if self.is_loose_equal(&subject_val, &pat_val) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if !hit {
+                            continue;
+                        }
+                    }
+                    matched = true;
+
+                    match self.execute_block(&case.body)? {
+                        ControlFlow::None => {} // fallthrough ke case berikutnya
+                        ControlFlow::Break(1) => return Ok(ControlFlow::None),
+                        ControlFlow::Break(n) => return Ok(ControlFlow::Break(n - 1)),
+                        other => return Ok(other),
+                    }
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::Break(level) => Ok(ControlFlow::Break(level.unwrap_or(1))),
+            Stmt::Continue(level) => Ok(ControlFlow::Continue(level.unwrap_or(1))),
+            Stmt::Unset(targets) => {
+                for target in targets {
+                    self.unset_target(target)?;
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::Const { name, value } => {
+                let val = self.eval_expr(value)?;
+                self.global_constants.insert(name.clone(), val);
+                Ok(ControlFlow::None)
+            }
+            Stmt::Global(names) => {
+                let frame = self
+                    .global_bindings
+                    .last_mut()
+                    .expect("Global binding stack kosong");
+                for name in names {
+                    frame.insert(name.clone());
                 }
                 Ok(ControlFlow::None)
             }
@@ -333,10 +488,12 @@ impl Interpreter {
                     self.set_var(value_var, v);
 
                     match self.execute_block(body)? {
-                        ControlFlow::Return(ret_val) => return Ok(ControlFlow::Return(ret_val)),
-                        ControlFlow::Throw(exc) => return Ok(ControlFlow::Throw(exc)),
-                        ControlFlow::Exit => return Ok(ControlFlow::Exit),
                         ControlFlow::None => {}
+                        ControlFlow::Continue(1) => continue,
+                        ControlFlow::Break(1) => break,
+                        ControlFlow::Break(n) => return Ok(ControlFlow::Break(n - 1)),
+                        ControlFlow::Continue(n) => return Ok(ControlFlow::Continue(n - 1)),
+                        other => return Ok(other),
                     }
                 }
                 Ok(ControlFlow::None)
@@ -394,6 +551,7 @@ impl Interpreter {
                 interfaces,
                 traits,
                 properties,
+                constants,
                 methods,
             } => {
                 let mut merged_props = Vec::new();
@@ -423,6 +581,12 @@ impl Interpreter {
                         self.static_props
                             .insert((name.clone(), prop.name.clone()), init_val);
                     }
+                }
+
+                for (const_name, const_expr) in constants {
+                    let val = self.eval_expr(const_expr)?;
+                    self.class_constants
+                        .insert((name.clone(), const_name.clone()), val);
                 }
 
                 self.classes.insert(
@@ -564,10 +728,8 @@ impl Interpreter {
     fn execute_block(&mut self, stmts: &[Stmt]) -> Result<ControlFlow, String> {
         for stmt in stmts {
             match self.execute_stmt(stmt)? {
-                ControlFlow::Return(val) => return Ok(ControlFlow::Return(val)),
-                ControlFlow::Throw(exc) => return Ok(ControlFlow::Throw(exc)),
-                ControlFlow::Exit => return Ok(ControlFlow::Exit),
                 ControlFlow::None => {}
+                other => return Ok(other),
             }
         }
         Ok(ControlFlow::None)
@@ -649,6 +811,59 @@ impl Interpreter {
                 params: params.clone(),
                 body: body.clone(),
             }),
+            Expr::Closure { params, uses, body } => {
+                let mut captured = Vec::with_capacity(uses.len());
+                for name in uses {
+                    let val = self.get_var(name)?;
+                    captured.push((name.clone(), val));
+                }
+                Ok(Value::Closure {
+                    params: params.clone(),
+                    captured,
+                    body: body.clone(),
+                })
+            }
+            Expr::DynamicCall { callee, args } => {
+                let callable = self.eval_expr(callee)?;
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    self.push_args(a, &mut eval_args)?;
+                }
+                self.invoke_callable(callable, eval_args)
+            }
+            Expr::Spread(inner) => self.eval_expr(inner),
+            Expr::ConstantAccess(name) => self
+                .global_constants
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("[Runtime Error] Konstanta '{}' belum didefinisikan", name)),
+            Expr::ArrayDestructure { targets, value } => {
+                let src = self.eval_expr(value)?;
+                let arr = match src {
+                    Value::Array(a) => a,
+                    _ => {
+                        return Err(
+                            "[Runtime Error] Destructuring hanya berlaku untuk array".to_string()
+                        );
+                    }
+                };
+                let mut pos = 0;
+                for entry in targets {
+                    let val = match &entry.key {
+                        Some(k_expr) => {
+                            let key = self.eval_expr(k_expr)?.to_array_key()?;
+                            arr.get(&key).cloned().unwrap_or(Value::Null)
+                        }
+                        None => {
+                            let key = ArrayKey::Int(pos);
+                            pos += 1;
+                            arr.get(&key).cloned().unwrap_or(Value::Null)
+                        }
+                    };
+                    self.set_var(&entry.target, val);
+                }
+                Ok(Value::Null)
+            }
             Expr::Include { kind, path } => {
                 let path_str = self.eval_expr(path)?.to_radr_string();
                 self.eval_include(*kind, &path_str)
@@ -664,7 +879,7 @@ impl Interpreter {
             Expr::New { class_name, args } => {
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a)?);
+                    self.push_args(a, &mut eval_args)?;
                 }
                 self.instantiate_class(class_name, eval_args)
             }
@@ -700,7 +915,7 @@ impl Interpreter {
                 let obj_val = self.eval_expr(object)?;
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a)?);
+                    self.push_args(a, &mut eval_args)?;
                 }
                 if let Value::EnumCase(ref ec) = obj_val {
                     return self.call_enum_instance_method(ec, method, eval_args);
@@ -720,6 +935,9 @@ impl Interpreter {
                         target_class, member
                     ));
                 }
+                if let Some(val) = self.get_class_constant(&target_class, member) {
+                    return Ok(val);
+                }
                 self.get_static_prop(&target_class, member)
             }
             Expr::StaticCall {
@@ -730,7 +948,7 @@ impl Interpreter {
                 let target_class = self.resolve_class_keyword(class_name)?;
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
-                    eval_args.push(self.eval_expr(a)?);
+                    self.push_args(a, &mut eval_args)?;
                 }
                 if self.enums.contains_key(&target_class) {
                     return self.call_enum_static_method(&target_class, method, eval_args);
@@ -986,6 +1204,9 @@ impl Interpreter {
                 Err("__RADR_THROW__".to_string())
             }
             ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+            ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+            }
         }
     }
 
@@ -1058,10 +1279,24 @@ impl Interpreter {
         }
     }
 
+    /// Evaluasi satu argumen; ekspansi `...$arr` menjadi argumen individual.
+    fn push_args(&mut self, arg_expr: &Expr, out: &mut Vec<Value>) -> Result<(), String> {
+        if let Expr::Spread(inner) = arg_expr {
+            let val = self.eval_expr(inner)?;
+            match val {
+                Value::Array(arr) => out.extend(arr.entries.into_iter().map(|(_, v)| v)),
+                other => out.push(other),
+            }
+            return Ok(());
+        }
+        out.push(self.eval_expr(arg_expr)?);
+        Ok(())
+    }
+
     fn eval_call(&mut self, callee: &str, arg_exprs: &[Expr]) -> Result<Value, String> {
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg_expr in arg_exprs {
-            args.push(self.eval_expr(arg_expr)?);
+            self.push_args(arg_expr, &mut args)?;
         }
 
         if let Some(res) = self.call_builtin(callee, &args)? {
@@ -1100,7 +1335,7 @@ impl Interpreter {
 
     fn invoke_callable(&mut self, callable: Value, args: Vec<Value>) -> Result<Value, String> {
         match callable {
-            Value::ArrowFn { .. } | Value::UserFunction { .. } => {
+            Value::ArrowFn { .. } | Value::UserFunction { .. } | Value::Closure { .. } => {
                 self.call_user_callable(callable, args)
             }
             Value::String(target) => {
@@ -1142,6 +1377,28 @@ impl Interpreter {
 
     fn call_builtin(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, String> {
         match name {
+            "define" => {
+                let const_name = args
+                    .first()
+                    .ok_or("[Runtime Error] define() butuh nama konstanta")?
+                    .to_radr_string();
+                let val = args.get(1).cloned().unwrap_or(Value::Null);
+                self.global_constants.insert(const_name, val);
+                Ok(Some(Value::Bool(true)))
+            }
+            "constant" => {
+                let const_name = args
+                    .first()
+                    .ok_or("[Runtime Error] constant() butuh nama konstanta")?
+                    .to_radr_string();
+                match self.global_constants.get(&const_name).cloned() {
+                    Some(v) => Ok(Some(v)),
+                    None => Err(format!(
+                        "[Runtime Error] Konstanta '{}' belum didefinisikan",
+                        const_name
+                    )),
+                }
+            }
             // --- HTTP Response Helpers ---
             "header" => {
                 let raw = args
@@ -1809,9 +2066,7 @@ impl Interpreter {
 
         let mut local_scope = HashMap::new();
         local_scope.insert("this".to_string(), obj_val);
-        for (i, param) in method.params.iter().enumerate() {
-            local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
-        }
+        self.bind_params(&method.params, &args, &mut local_scope)?;
 
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
@@ -1827,6 +2082,9 @@ impl Interpreter {
                 Err("__RADR_THROW__".to_string())
             }
             ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+            ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+            }
         }
     }
 
@@ -1849,9 +2107,7 @@ impl Interpreter {
         if let Ok(this_val) = self.get_var("this") {
             local_scope.insert("this".to_string(), this_val);
         }
-        for (i, param) in method.params.iter().enumerate() {
-            local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
-        }
+        self.bind_params(&method.params, &args, &mut local_scope)?;
 
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
@@ -1867,6 +2123,9 @@ impl Interpreter {
                 Err("__RADR_THROW__".to_string())
             }
             ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+            ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+            }
         }
     }
 
@@ -1889,9 +2148,7 @@ impl Interpreter {
 
         let mut local_scope = HashMap::new();
         local_scope.insert("this".to_string(), Value::EnumCase(ec.clone()));
-        for (i, param) in method.params.iter().enumerate() {
-            local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
-        }
+        self.bind_params(&method.params, &args, &mut local_scope)?;
 
         self.scopes.push(local_scope);
         self.class_stack.push(ec.enum_name.clone());
@@ -1907,6 +2164,9 @@ impl Interpreter {
                 Err("__RADR_THROW__".to_string())
             }
             ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+            ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+            }
         }
     }
 
@@ -1969,9 +2229,7 @@ impl Interpreter {
                 })?;
 
                 let mut local_scope = HashMap::new();
-                for (i, param) in method.params.iter().enumerate() {
-                    local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
-                }
+                self.bind_params(&method.params, &args, &mut local_scope)?;
 
                 self.scopes.push(local_scope);
                 self.class_stack.push(enum_name.to_string());
@@ -1987,9 +2245,23 @@ impl Interpreter {
                         Err("__RADR_THROW__".to_string())
                     }
                     ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+                    ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                        Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+                    }
                 }
             }
         }
+    }
+
+    fn get_class_constant(&self, start_class: &str, member: &str) -> Option<Value> {
+        let mut cursor = Some(start_class.to_string());
+        while let Some(curr) = cursor {
+            if let Some(val) = self.class_constants.get(&(curr.clone(), member.to_string())) {
+                return Some(val.clone());
+            }
+            cursor = self.classes.get(&curr).and_then(|c| c.parent.clone());
+        }
+        None
     }
 
     fn get_static_prop(&self, start_class: &str, member: &str) -> Result<Value, String> {
@@ -2119,7 +2391,10 @@ impl Interpreter {
                 Some(inner) => Self::radr_to_json(inner),
                 None => serde_json::Value::String(ec.case_name.clone()),
             },
-            Value::DbConn(_) | Value::UserFunction { .. } | Value::ArrowFn { .. } => {
+            Value::DbConn(_)
+            | Value::UserFunction { .. }
+            | Value::ArrowFn { .. }
+            | Value::Closure { .. } => {
                 serde_json::Value::Null
             }
         }
@@ -2199,14 +2474,106 @@ impl Interpreter {
     }
 
     fn get_var(&self, name: &str) -> Result<Value, String> {
+        if self.is_global_bound(name)
+            && let Some(global_scope) = self.scopes.first()
+            && let Some(v) = global_scope.get(name)
+        {
+            return Ok(v.clone());
+        }
         self.current_scope()
             .get(name)
             .cloned()
             .ok_or_else(|| format!("[Runtime Error] Variabel '${}' belum didefinisikan", name))
     }
 
+    fn is_global_bound(&self, name: &str) -> bool {
+        self.global_bindings
+            .last()
+            .is_some_and(|frame| frame.contains(name))
+    }
+
     fn set_var(&mut self, name: &str, value: Value) {
+        if self.is_global_bound(name)
+            && let Some(global_scope) = self.scopes.first_mut()
+        {
+            global_scope.insert(name.to_string(), value);
+            return;
+        }
         self.current_scope_mut().insert(name.to_string(), value);
+    }
+
+    fn unset_target(&mut self, target: &Expr) -> Result<(), String> {
+        match target {
+            Expr::Variable(name) => {
+                self.current_scope_mut().remove(name);
+                Ok(())
+            }
+            Expr::MemberAccess { object, member } => {
+                let obj_val = self.eval_expr(object)?;
+                match obj_val {
+                    Value::Object(obj_rc) => {
+                        obj_rc.borrow_mut().properties.remove(member);
+                        Ok(())
+                    }
+                    _ => Err("[Runtime Error] Tidak bisa menghapus properti pada tipe bukan object".to_string()),
+                }
+            }
+            Expr::IndexAccess { .. } => {
+                let mut indices = Vec::new();
+                let mut current = target;
+                while let Expr::IndexAccess { target: inner, index } = current {
+                    let key_opt = match index {
+                        Some(idx_expr) => Some(self.eval_expr(idx_expr)?.to_array_key()?),
+                        None => None,
+                    };
+                    indices.push(key_opt);
+                    current = inner;
+                }
+                indices.reverse();
+
+                let root_name = match current {
+                    Expr::Variable(name) => name.clone(),
+                    _ => return Err("[Runtime Error] Target unset array tidak valid".to_string()),
+                };
+
+                let Some(mut root_val) = self.current_scope().get(&root_name).cloned() else {
+                    return Ok(());
+                };
+
+                Self::remove_nested_index(&mut root_val, &indices)?;
+                self.set_var(&root_name, root_val);
+                Ok(())
+            }
+            _ => Err("[Runtime Error] Target unset tidak valid".to_string()),
+        }
+    }
+
+    fn remove_nested_index(
+        current_val: &mut Value,
+        indices: &[Option<ArrayKey>],
+    ) -> Result<(), String> {
+        let Some((first, rest)) = indices.split_first() else {
+            return Err("[Runtime Error] Target unset tidak valid".to_string());
+        };
+        let arr = match current_val {
+            Value::Array(a) => a,
+            _ => return Ok(()),
+        };
+
+        if rest.is_empty() {
+            if let Some(key) = first {
+                arr.entries.retain(|(k, _)| k != key);
+            }
+            return Ok(());
+        }
+
+        let key = first
+            .as_ref()
+            .ok_or("[Runtime Error] Tidak bisa memakai '[]' di tengah rantai indeks")?;
+        if let Some((_, next_val)) = arr.entries.iter_mut().find(|(k, _)| k == key) {
+            Self::remove_nested_index(next_val, rest)?;
+        }
+        Ok(())
     }
 
     fn assign_target(&mut self, target: &Expr, value: Value) -> Result<(), String> {
@@ -2483,15 +2850,41 @@ impl Interpreter {
         }
     }
 
+    /// Bind parameter (default + variadic) ke scope baru.
+    fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &mut HashMap<String, Value>) -> Result<(), String> {
+        let mut idx = 0;
+        for p in params {
+            if p.variadic {
+                let mut arr = RadrArray::new();
+                for v in args.iter().skip(idx) {
+                    arr.push(v.clone());
+                }
+                scope.insert(p.name.clone(), Value::Array(arr));
+                idx = args.len();
+                continue;
+            }
+            let val = match args.get(idx) {
+                Some(v) => v.clone(),
+                None => match &p.default {
+                    Some(expr) => self.eval_expr(expr)?,
+                    None => Value::Null,
+                },
+            };
+            scope.insert(p.name.clone(), val);
+            idx += 1;
+        }
+        Ok(())
+    }
+
     fn call_user_callable(&mut self, func_val: Value, args: Vec<Value>) -> Result<Value, String> {
         match func_val {
             Value::UserFunction { params, body } => {
                 let mut local_scope = HashMap::new();
-                for (i, param) in params.iter().enumerate() {
-                    local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
-                }
+                self.bind_params(&params, &args, &mut local_scope)?;
                 self.scopes.push(local_scope);
+                self.global_bindings.push(HashSet::new());
                 let exec_res = self.execute_block(&body);
+                self.global_bindings.pop();
                 self.scopes.pop();
 
                 match exec_res? {
@@ -2502,13 +2895,40 @@ impl Interpreter {
                         "[Uncaught Exception] {}",
                         err_val.to_radr_string()
                     )),
+                    ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                        Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+                    }
+                }
+            }
+            Value::Closure {
+                params,
+                captured,
+                body,
+            } => {
+                let mut local_scope: HashMap<String, Value> = captured.into_iter().collect();
+                self.bind_params(&params, &args, &mut local_scope)?;
+                self.scopes.push(local_scope);
+                self.global_bindings.push(HashSet::new());
+                let exec_res = self.execute_block(&body);
+                self.global_bindings.pop();
+                self.scopes.pop();
+
+                match exec_res? {
+                    ControlFlow::Return(v) => Ok(v),
+                    ControlFlow::None => Ok(Value::Null),
+                    ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+                    ControlFlow::Throw(err_val) => Err(format!(
+                        "[Uncaught Exception] {}",
+                        err_val.to_radr_string()
+                    )),
+                    ControlFlow::Break(_) | ControlFlow::Continue(_) => {
+                        Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
+                    }
                 }
             }
             Value::ArrowFn { params, body } => {
                 let mut local_scope = HashMap::new();
-                for (i, param) in params.iter().enumerate() {
-                    local_scope.insert(param.clone(), args.get(i).cloned().unwrap_or(Value::Null));
-                }
+                self.bind_params(&params, &args, &mut local_scope)?;
                 self.scopes.push(local_scope);
                 let result = self.eval_expr(&body);
                 self.scopes.pop();

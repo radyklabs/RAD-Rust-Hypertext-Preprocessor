@@ -16,7 +16,16 @@ pub enum TokenKind {
     Else,
     ElseIf,
     While,
+    For,
     ForEach,
+    Do,
+    Switch,
+    Default,
+    Break,
+    Continue,
+    Unset,
+    Const,
+    Global,
     As,
     Function,
     Fn,
@@ -69,6 +78,7 @@ pub enum TokenKind {
     Increment,    // ++
     Decrement,    // --
     Instanceof,   // instanceof
+    Ellipsis,     // ...
 
     // Operator & Simbol
     Assign,       // =
@@ -273,7 +283,9 @@ impl Lexer {
                 }
             }
             '.' => {
-                if self.match_char('=') {
+                if self.match_str("..") {
+                    TokenKind::Ellipsis
+                } else if self.match_char('=') {
                     TokenKind::DotEqual
                 } else {
                     TokenKind::Dot
@@ -392,7 +404,17 @@ impl Lexer {
             "else" => TokenKind::Else,
             "elseif" => TokenKind::ElseIf,
             "while" => TokenKind::While,
+            "for" => TokenKind::For,
             "foreach" => TokenKind::ForEach,
+            "do" => TokenKind::Do,
+            "switch" => TokenKind::Switch,
+            "case" => TokenKind::Case,
+            "default" => TokenKind::Default,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "unset" => TokenKind::Unset,
+            "const" => TokenKind::Const,
+            "global" => TokenKind::Global,
             "as" => TokenKind::As,
             "function" => TokenKind::Function,
             "fn" => TokenKind::Fn,
@@ -418,7 +440,6 @@ impl Lexer {
             "trait" => TokenKind::Trait,
             "use" => TokenKind::Use,
             "enum" => TokenKind::Enum,
-            "case" => TokenKind::Case,
             "try" => TokenKind::Try,
             "catch" => TokenKind::Catch,
             "finally" => TokenKind::Finally,
