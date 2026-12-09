@@ -577,6 +577,14 @@ impl Interpreter {
 
     fn eval_expr(&mut self, expr: &Expr) -> Result<Value, String> {
         match expr {
+            Expr::InterpolatedString(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    let val = self.eval_expr(p)?;
+                    out.push_str(&val.to_radr_string());
+                }
+                Ok(Value::String(out))
+            }
             Expr::Literal(lit) => Ok(match lit {
                 Literal::Int(i) => Value::Int(*i),
                 Literal::Float(f) => Value::Float(*f),
