@@ -6,7 +6,10 @@ pub enum TokenKind {
     // Literal & Identifier
     Variable(String),   // $nama (disimpan tanpa tanda $)
     Identifier(String), // nama fungsi, konstanta, dll.
-    StringLit(String),  // "teks" atau 'teks'
+    StringLit(String),           // "teks" atau 'teks'
+    StringPart(String),         // potongan string double-quote di dalam interpolasi
+    InterpolatedExpr(String),   // ${expr} dalam string double-quote
+    InterpolatedString(String), // "..." dengan interpolasi $var / ${expr}
     IntLit(i64),        // 42
     FloatLit(f64),      // 3.14
 
@@ -113,7 +116,8 @@ pub struct Lexer {
     chars: Vec<char>,
     pos: usize,
     line: usize,
-    in_code: bool,
+    pub in_code: bool,
+    pending_tokens: Vec<Token>,
 }
 
 impl Lexer {
@@ -123,6 +127,7 @@ impl Lexer {
             pos: 0,
             line: 1,
             in_code: false, // Dimulai dari mode HTML seperti PHP
+            pending_tokens: Vec::new(),
         }
     }
 
@@ -130,6 +135,11 @@ impl Lexer {
         let mut tokens = Vec::new();
 
         while !self.is_at_end() {
+            // Flush pending tokens (misal: `Dollar` dari interpolasi).
+            while let Some(pending) = self.pending_tokens.pop() {
+                tokens.push(pending);
+            }
+
             if !self.in_code {
                 if let Some(html_token) = self.read_raw_html() {
                     tokens.push(html_token);
@@ -156,6 +166,11 @@ impl Lexer {
                 let token = self.read_code_token()?;
                 tokens.push(token);
             }
+        }
+
+        // Flush pending tokens terakhir.
+        while let Some(pending) = self.pending_tokens.pop() {
+            tokens.push(pending);
         }
 
         tokens.push(Token {
@@ -467,39 +482,85 @@ impl Lexer {
         }
     }
 
+    /// Tokenisasi string: single-quote literal murni; double-quote mendukung
+    /// interpolasi `$var` — string menjadi `InterpolatedString`.
     fn read_string(&mut self, quote: char) -> Result<TokenKind, String> {
         let start_line = self.line;
         let mut value = String::new();
+        let mut parts: Vec<String> = Vec::new();
+        let mut current_literal = String::new();
 
-        while let Some(c) = self.advance() {
+        loop {
+            let c = match self.advance() {
+                Some(c) => c,
+                None => {
+                    return Err(format!(
+                        "[Lexer Error] Baris {}: String belum ditutup",
+                        start_line
+                    ))
+                }
+            };
+
             if c == quote {
-                return Ok(TokenKind::StringLit(value));
+                if !current_literal.is_empty() {
+                    parts.push(current_literal);
+                }
+                if parts.is_empty() {
+                    return Ok(TokenKind::StringLit(value));
+                }
+                // String dengan interpolasi: gabungkan semua bagian
+                let full = parts.join("");
+                return Ok(TokenKind::InterpolatedString(full));
             }
+
             if c == '\\' {
                 if let Some(escaped) = self.advance() {
                     match escaped {
-                        'n' => value.push('\n'),
-                        'r' => value.push('\r'),
-                        't' => value.push('\t'),
-                        '\\' => value.push('\\'),
-                        '\'' => value.push('\''),
-                        '"' => value.push('"'),
-                        '$' => value.push('$'),
+                        'n' => current_literal.push('\n'),
+                        'r' => current_literal.push('\r'),
+                        't' => current_literal.push('\t'),
+                        '\\' => current_literal.push('\\'),
+                        '\'' => current_literal.push('\''),
+                        '"' => current_literal.push('"'),
+                        '$' => current_literal.push('$'),
                         other => {
-                            value.push('\\');
-                            value.push(other);
+                            current_literal.push('\\');
+                            current_literal.push(other);
                         }
                     }
                 }
-            } else {
-                value.push(c);
+                continue;
             }
-        }
 
-        Err(format!(
-            "[Lexer Error] Baris {}: String belum ditutup",
-            start_line
-        ))
+            // Interpolasi hanya berlaku untuk string double-quote: `$` diikuti
+            // identifier (variabel).
+            if quote == '"' && c == '$' {
+                let next = self.peek();
+                if next.is_some_and(|n| Self::is_ident_start(n)) {
+                    // Simpan literal saat ini
+                    if !current_literal.is_empty() {
+                        parts.push(current_literal);
+                        current_literal = String::new();
+                    }
+                    // Baca nama variabel
+                    let mut name = String::new();
+                    name.push('$');
+                    while let Some(c) = self.peek() {
+                        if Self::is_ident_continue(c) {
+                            name.push(self.advance().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                    parts.push(name);
+                    continue;
+                }
+                current_literal.push('$');
+                continue;
+            }
+
+            current_literal.push(c);
+        }
     }
 
     fn skip_whitespace_and_comments(&mut self) {
@@ -587,11 +648,11 @@ impl Lexer {
         true
     }
 
-    fn is_ident_start(c: char) -> bool {
+    pub fn is_ident_start(c: char) -> bool {
         c.is_ascii_alphabetic() || c == '_'
     }
 
-    fn is_ident_continue(c: char) -> bool {
+    pub fn is_ident_continue(c: char) -> bool {
         c.is_ascii_alphanumeric() || c == '_'
     }
 }

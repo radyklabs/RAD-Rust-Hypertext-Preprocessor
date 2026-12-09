@@ -514,6 +514,51 @@ impl Parser {
 
     // --- Parsing Expressions (Urutan Precedence dari terendah ke tertinggi) ---
 
+    /// Rakit string interpolasi dari token `InterpolatedString` (placeholder
+    /// sederhana dari lexer) menjadi `Expr::InterpolatedString`.
+    fn parse_interpolated_string(&mut self, raw: String) -> Result<Expr, String> {
+        // `raw` berisi string dengan placeholder `$var`.
+        // Parser merakit `InterpolatedString` dari placeholder.
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut i = 0;
+        let mut current_literal = String::new();
+
+        while i < raw.len() {
+            let c = raw.as_bytes()[i] as char;
+            if c == '$' && i + 1 < raw.len() && crate::lexer::Lexer::is_ident_start(raw.as_bytes()[i + 1] as char) {
+                // Interpolasi: `$var`
+                if !current_literal.is_empty() {
+                    parts.push(Expr::Literal(Literal::String(current_literal)));
+                    current_literal = String::new();
+                }
+                i += 1; // skip `$`
+                let start = i;
+                while i < raw.len() && crate::lexer::Lexer::is_ident_continue(raw.as_bytes()[i] as char) {
+                    i += 1;
+                }
+                let var_name = raw[start..i].to_string();
+                if !var_name.is_empty() {
+                    parts.push(Expr::Variable(var_name));
+                }
+            } else {
+                current_literal.push(c);
+                i += 1;
+            }
+        }
+
+        if !current_literal.is_empty() {
+            parts.push(Expr::Literal(Literal::String(current_literal)));
+        }
+
+        if parts.len() == 1 {
+            if let Expr::Literal(Literal::String(s)) = &parts[0] {
+                return Ok(Expr::Literal(Literal::String(s.clone())));
+            }
+        }
+
+        Ok(Expr::InterpolatedString(parts))
+    }
+
     fn parse_expression(&mut self) -> Result<Expr, String> {
         self.parse_assignment()
     }
@@ -926,6 +971,10 @@ impl Parser {
             TokenKind::StringLit(v) => {
                 self.advance();
                 Ok(Expr::Literal(Literal::String(v)))
+            }
+            TokenKind::InterpolatedString(raw) => {
+                self.advance();
+                self.parse_interpolated_string(raw)
             }
             TokenKind::True => {
                 self.advance();
