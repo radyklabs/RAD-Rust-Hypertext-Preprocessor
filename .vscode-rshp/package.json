@@ -1,7 +1,7 @@
 {
-  "name": "radr-language",
-  "displayName": "Radr Language Support",
-  "description": "Syntax highlighting and language support for .radr files",
+  "name": "rshp-language",
+  "displayName": "Rshp Language Support",
+  "description": "Syntax highlighting and language support for .rshp files (RAD Rust Hypertext Preprocessor)",
   "version": "0.1.0",
   "publisher": "rahendz",
   "engines": {
@@ -13,17 +13,17 @@
   "contributes": {
     "languages": [
       {
-        "id": "radr",
-        "aliases": ["Radr", "radr"],
-        "extensions": [".radr"],
+        "id": "rshp",
+        "aliases": ["Rshp", "rshp", "RsHP"],
+        "extensions": [".rshp"],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "radr",
-        "scopeName": "text.html.radr",
-        "path": "./syntaxes/radr.tmLanguage.json",
+        "language": "rshp",
+        "scopeName": "text.html.rshp",
+        "path": "./syntaxes/rshp.tmLanguage.json",
         "embeddedLanguages": {
           "source.php": "php",
           "text.html.basic": "html"

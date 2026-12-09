@@ -1,17 +1,21 @@
-# RADRust (`radr`)
+# RAD Rust Hypertext Preprocessor (`rshp`)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/rust-1.85+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg?style=flat-square&logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/)
-[![Status](https://img.shields.io/badge/status-phase%201%20in%20progress-blue?style=flat-square)](#-project-status)
-[![GitHub Stars](https://img.shields.io/github/stars/radyklabs/RADRust?style=flat-square&logo=github)](https://github.com/radyklabs/RADRust/stargazers)
-[![GitHub Issues](https://img.shields.io/github/issues/radyklabs/RADRust?style=flat-square&logo=github)](https://github.com/radyklabs/RADRust/issues)
+[![Status](https://img.shields.io/badge/status-experimental-orange?style=flat-square)](#-project-status)
+[![GitHub Stars](https://img.shields.io/github/stars/radyklabs/RAD-Rust-Hypertext-Preprocessor?style=flat-square&logo=github)](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/stargazers)
+[![GitHub Issues](https://img.shields.io/github/issues/radyklabs/RAD-Rust-Hypertext-Preprocessor?style=flat-square&logo=github)](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/issues)
 
 ---
 
-**RADRust** is a dynamic scripting language inspired by **PHP 8.1+**, built from the ground up in **Rust** on top of a *Tree-Walk Interpreter* architecture.
+> ⚠️ **EXPERIMENTAL PROJECT** — `rshp` is under active development. Syntax, APIs, and behavior may change without notice. Not recommended for production use yet. See [Project Status](#-project-status) for current phase.
 
-`radr` bridges the developer ergonomics and familiarity of the PHP ecosystem with the native execution speed, memory safety, and single-binary distribution of Rust—allowing PHP developers to build CLI tools, dynamic websites, REST APIs, and desktop applications without learning a new systems language.
+---
+
+**RAD Rust Hypertext Preprocessor** is a dynamic scripting language inspired by **PHP 8.1+**, built from the ground up in **Rust** on top of a *Tree-Walk Interpreter* architecture.
+
+`rshp` bridges the developer ergonomics and familiarity of the PHP ecosystem with the native execution speed, memory safety, and single-binary distribution of Rust—allowing PHP developers to build CLI tools, dynamic websites, REST APIs, and desktop applications without learning a new systems language.
 
 ---
 
@@ -19,8 +23,8 @@
 
 | Category | Features |
 |----------|----------|
-| **Templating** | First-class HTML templating with `<?radr ... ?>` code blocks, mixed HTML mode |
-| **HTTP Server** | Built-in zero-config dev server (`radr serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_SERVER` |
+| **Templating** | First-class HTML templating with `<?rshp ... ?>` code blocks, mixed HTML mode |
+| **HTTP Server** | Built-in zero-config dev server (`rshp serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_SERVER` |
 | **Database** | Embedded SQLite via `rusqlite` with parameterized queries (`db_exec`, `db_query`) |
 | **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof` |
 | **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions |
@@ -31,7 +35,7 @@
 ## 🏗 Architecture
 
 ```text
-Source Code (.radr)
+Source Code (.rshp)
        │
        ▼
 ┌──────────────┐
@@ -67,8 +71,8 @@ Source Code (.radr)
 
 ```powershell
 # Clone and build
-git clone https://github.com/radyklabs/RADRust.git
-cd RADRust
+git clone https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor.git
+cd RAD-Rust-Hypertext-Preprocessor
 cargo build --release
 ```
 
@@ -76,16 +80,16 @@ cargo build --release
 
 ```powershell
 # Run a script
-.\target\release\radr.exe path\to\script.radr
+.\target\release\rshp.exe path\to\script.rshp
 
 # Run the test suite
-Get-ChildItem tests\*.radr | ForEach-Object { .\target\release\radr.exe $_.FullName }
+Get-ChildItem tests\*.rshp | ForEach-Object { .\target\release\rshp.exe $_.FullName }
 
-# Start development HTTP server (serves public/ and index.radr by default)
-.\target\release\radr.exe serve
+# Start development HTTP server (serves public/ and index.rshp by default)
+.\target\release\rshp.exe serve
 
 # Run desktop application mode
-.\target\release\radr.exe desktop
+.\target\release\rshp.exe desktop
 ```
 
 ---
@@ -96,8 +100,8 @@ Get-ChildItem tests\*.radr | ForEach-Object { .\target\release\radr.exe $_.FullN
 
 Verified example — every construct below runs on the current build:
 
-```radr
-<?radr
+```rshp
+<?rshp
 // PHP 8.1+ match expression (strict ===)
 $code = 200;
 $status = match ($code) {
@@ -159,8 +163,8 @@ Planned (Phase 2, not implemented yet): `$_COOKIE`, `$_SESSION`, `$_FILES`, `$_E
 
 ### Database (SQLite)
 
-```radr
-<?radr
+```rshp
+<?rshp
 $db = db_connect("app.db");
 
 // Parameterized queries (SQL injection safe)
@@ -187,7 +191,7 @@ This README is the public documentation. Additional development documents — de
 | Public resource | Description |
 |----------|-------------|
 | [AGENTS.md](AGENTS.md) | Instructions for AI contributors |
-| [tests/](tests) | Executable `.radr` feature tests |
+| [tests/](tests) | Executable `.rshp` feature tests |
 | [Roadmap](#-project-status) | Phase status summary (this page) |
 
 ---
@@ -221,8 +225,8 @@ cargo clippy -- -D warnings
 # Build release binary
 cargo build --release
 
-# Run the .radr test suite
-Get-ChildItem tests\*.radr | ForEach-Object { .\target\release\radr.exe $_.FullName }
+# Run the .rshp test suite
+Get-ChildItem tests\*.rshp | ForEach-Object { .\target\release\rshp.exe $_.FullName }
 
 # Format code
 cargo fmt
@@ -230,7 +234,7 @@ cargo fmt
 
 ### Configuration
 
-Create `settings.json` in the working directory or beside `radr.exe`:
+Create `settings.json` in the working directory or beside `rshp.exe`:
 
 ```json
 {
@@ -243,7 +247,7 @@ Create `settings.json` in the working directory or beside `radr.exe`:
   "desktop": {
     "width": 1200,
     "height": 800,
-    "title": "RADRust App"
+    "title": "RSHP App"
   }
 }
 ```
@@ -255,7 +259,7 @@ Create `settings.json` in the working directory or beside `radr.exe`:
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feat/amazing-feature`)
 3. Follow the existing patterns in `src/` (pipeline: `lexer` → `ast` → `parser` → `interpreter`)
-4. Run `cargo check`, `cargo clippy -- -D warnings`, and the `.radr` test suite before committing
+4. Run `cargo check`, `cargo clippy -- -D warnings`, and the `.rshp` test suite before committing
 5. Submit a Pull Request
 
 ### Code Style
@@ -287,7 +291,7 @@ See the [Project Status](#-project-status) table above for phase milestones.
 - **Path traversal guards**: the HTTP server resolves request paths against the document root
 - **Memory safety**: Rust ownership model prevents buffer overflows and use-after-free
 
-Report vulnerabilities via [GitHub Security Advisories](https://github.com/radyklabs/RADRust/security/advisories/new).
+Report vulnerabilities via [GitHub Security Advisories](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/security/advisories/new).
 
 ---
 
@@ -306,8 +310,8 @@ MIT License — see [LICENSE](LICENSE) for details.
 
 <div align="center">
 
-**Made with ❤️ by the RADRust team**
+**Made with ❤️ by the RAD Rust Hypertext Preprocessor team**
 
-[⭐ Star us on GitHub](https://github.com/radyklabs/RADRust) • [🐛 Report Bug](https://github.com/radyklabs/RADRust/issues) • [💡 Request Feature](https://github.com/radyklabs/RADRust/issues/new)
+[⭐ Star us on GitHub](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor) • [🐛 Report Bug](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/issues) • [💡 Request Feature](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/issues/new)
 
 </div>

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RadrConfig {
-    /// Mode default jika radr.exe dijalankan tanpa argumen ("desktop" | "serve" | "cli")
+    /// Mode default jika rshp.exe dijalankan tanpa argumen ("desktop" | "serve" | "cli")
     pub mode: String,
     pub desktop: DesktopConfig,
     pub server: ServerConfig,
@@ -53,10 +53,10 @@ impl Default for RadrConfig {
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
-            entry: "app/main.radr".to_string(),
+            entry: "app/main.rshp".to_string(),
             host: "127.0.0.1".to_string(),
             port: 0,
-            title: "Radr Desktop App".to_string(),
+            title: "RSHP Desktop App".to_string(),
             dynamic_title: true,
             icon: None,
             width: 1024.0,
@@ -83,7 +83,7 @@ impl Default for ServerConfig {
 }
 
 impl RadrConfig {
-    /// Cek ./settings.json (folder proyek) terlebih dahulu, lalu cek di samping radr.exe
+    /// Cek ./settings.json (folder proyek) terlebih dahulu, lalu cek di samping rshp.exe
     pub fn load_from_exe_dir() -> Self {
         let local_path = PathBuf::from("settings.json");
         let config_path = if local_path.exists() {
@@ -123,7 +123,7 @@ impl RadrConfig {
         }
     }
 
-    /// Resolusi path relatif: utamakan folder kerja saat ini jika ada, jika tidak gunakan folder radr.exe
+    /// Resolusi path relatif: utamakan folder kerja saat ini jika ada, jika tidak gunakan folder rshp.exe
     pub fn resolve_relative_to_exe(path_str: &str) -> PathBuf {
         let p = PathBuf::from(path_str);
         if p.is_absolute() || p.exists() {

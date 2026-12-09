@@ -45,7 +45,7 @@ pub fn start_server(host: &str, root_dir: &str, start_port: u16) -> Result<(), S
     }
 
     let display_host = if host == "0.0.0.0" { "localhost" } else { host };
-    println!("Radr Server berjalan di http://{}:{} (bind: {})", display_host, active_port, host);
+    println!("RSHP Server berjalan di http://{}:{} (bind: {})", display_host, active_port, host);
     println!("Document root: {}", root_path.display());
     println!("Tekan Ctrl+C untuk berhenti.\n");
 
@@ -173,9 +173,9 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         .and_then(|e| e.to_str())
         .unwrap_or("");
 
-    if ext == "radr" {
+    if ext == "rshp" {
         let source = fs::read_to_string(&target_file)
-            .map_err(|e| format!("Gagal membaca file .radr: {}", e))?;
+            .map_err(|e| format!("Gagal membaca file .rshp: {}", e))?;
 
         let get_array = parse_query_string(query_str);
         let post_array = if content_type.contains("application/x-www-form-urlencoded") {
@@ -310,7 +310,7 @@ fn resolve_safe_path(root_dir: &Path, raw_path: &str) -> Option<PathBuf> {
     }
 
     if full_path.is_dir() {
-        let index_radr = full_path.join("index.radr");
+        let index_radr = full_path.join("index.rshp");
         if index_radr.exists() {
             return Some(index_radr);
         }

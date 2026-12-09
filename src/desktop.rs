@@ -127,7 +127,7 @@ pub fn launch_desktop(cfg: &DesktopConfig) -> Result<(), String> {
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                println!("Aplikasi Desktop Radr aktif -> {}", start_url);
+                println!("Aplikasi Desktop RSHP aktif -> {}", start_url);
             }
             Event::UserEvent(UserEvent::DragWindow) => {
                 if let Some(ref win) = window_opt {

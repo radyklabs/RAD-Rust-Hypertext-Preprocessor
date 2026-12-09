@@ -1,4 +1,4 @@
-<?radr
+<?rshp
 // Compound assign
 $a = 10;
 $a += 5; echo "+= : $a\n"; // 15

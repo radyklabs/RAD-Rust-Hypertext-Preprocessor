@@ -20,7 +20,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     let cfg = RadrConfig::load_from_exe_dir();
 
-    // Jika dijalankan tanpa argumen (misal klik dua kali radr.exe), ikuti "mode" di settings.json
+    // Jika dijalankan tanpa argumen (misal klik dua kali rshp.exe), ikuti "mode" di settings.json
     if args.len() < 2 {
         match cfg.mode.as_str() {
             "desktop" => {
@@ -56,7 +56,7 @@ fn main() {
     match args[1].as_str() {
         "run" => {
             if args.len() < 3 {
-                eprintln!("Error: Tentukan path file .radr yang ingin dijalankan.");
+                eprintln!("Error: Tentukan path file .rshp yang ingin dijalankan.");
                 print_usage();
                 process::exit(1);
             }
@@ -157,7 +157,7 @@ fn main() {
             }
         }
         "--help" | "-h" => print_usage(),
-        file_path if file_path.ends_with(".radr") => {
+        file_path if file_path.ends_with(".rshp") => {
             run_file(file_path);
         }
         unknown => {
@@ -213,12 +213,12 @@ fn run_file(path: &str) {
 }
 
 fn print_usage() {
-    println!("Radr Language Runtime v0.1.0");
+    println!("RAD Rust Hypertext Preprocessor (rshp) v0.1.0 — EXPERIMENTAL");
     println!("Penggunaan:");
-    println!("  radr run <file.radr>                     Jalankan file .radr di terminal");
-    println!("  radr <file.radr>                         Jalan pintas menjalankan file .radr");
-    println!("  radr serve [folder] [--port 8080]        Jalankan built-in HTTP server");
-    println!("  radr desktop [file.radr] [opsi...]       Buka file .radr sebagai Desktop GUI");
+    println!("  rshp run <file.rshp>                     Jalankan file .rshp di terminal");
+    println!("  rshp <file.rshp>                         Jalan pintas menjalankan file .rshp");
+    println!("  rshp serve [folder] [--port 8080]        Jalankan built-in HTTP server");
+    println!("  rshp desktop [file.rshp] [opsi...]       Buka file .rshp sebagai Desktop GUI");
     println!("\nOpsi Desktop (bisa juga diatur via settings.json):");
     println!("  --title, -t <teks>     Judul jendela aplikasi");
     println!("  --width, -w <angka>    Lebar jendela (default: 1024)");

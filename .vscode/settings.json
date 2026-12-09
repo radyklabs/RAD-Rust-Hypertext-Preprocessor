@@ -1,7 +1,7 @@
 {
     "git.ignoreLimitWarning": false,
     "files.associations": {
-        ".radr": "Radr"
+        "*.rshp": "Rshp"
     },
 	"git.path": "D:\\Programs\\Git\\bin\\git.exe",
 }

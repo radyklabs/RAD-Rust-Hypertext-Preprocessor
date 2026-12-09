@@ -172,7 +172,7 @@ impl Lexer {
 
         while !self.is_at_end() {
             if self.starts_with_open_tag() {
-                self.advance_by(6); // lewati "<?radr"
+                self.advance_by(6); // lewati "<?rshp"
                 self.in_code = true;
                 break;
             }
@@ -193,7 +193,7 @@ impl Lexer {
     }
 
     fn starts_with_open_tag(&self) -> bool {
-        let tag = ['<', '?', 'r', 'a', 'd', 'r'];
+        let tag = ['<', '?', 'r', 's', 'h', 'p'];
         if self.pos + tag.len() > self.chars.len() {
             return false;
         }
@@ -202,7 +202,7 @@ impl Lexer {
                 return false;
             }
         }
-        // Pastikan setelah "<?radr" adalah whitespace atau EOF
+        // Pastikan setelah "<?rshp" adalah whitespace atau EOF
         match self.chars.get(self.pos + tag.len()) {
             None => true,
             Some(c) => c.is_whitespace(),

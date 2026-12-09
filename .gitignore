@@ -5,7 +5,7 @@
 /katalog.db
 
 # Scratch output
-/audit_radr.txt
+/audit_rshp.txt
 
 /public/*
-!/public/index.radr
+!/public/index.rshp

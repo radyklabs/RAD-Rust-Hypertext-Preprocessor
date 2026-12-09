@@ -1,4 +1,4 @@
-<?radr
+<?rshp
 // Casts with concatenation
 $k = "123";
 $l = (int)$k;

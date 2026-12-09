@@ -1,4 +1,4 @@
-<?radr
+<?rshp
 class ProdukController {
     public function detail($kategori, $id) {
         return [

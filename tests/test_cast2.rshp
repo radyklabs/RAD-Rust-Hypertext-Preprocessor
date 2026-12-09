@@ -1,4 +1,4 @@
-<?radr
+<?rshp
 $k = "123";
 $l = (int)$k;
 echo "Cast int: " . $l . "\n";

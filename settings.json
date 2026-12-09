@@ -1,7 +1,12 @@
 {
-  "mode": "desktop",
+  "mode": "serve",
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "root": "public"
+  },
   "desktop": {
-    "entry": "public/index.radr",
+    "entry": "public/index.rshp",
     "title": "",
     "host": "127.0.0.1",
     "port": 0,
