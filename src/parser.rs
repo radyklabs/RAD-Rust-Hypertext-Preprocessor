@@ -1,5 +1,5 @@
 use crate::ast::{
-    ArrayEntry, BinaryOp, CatchClause, EnumCaseDecl, Expr, IncludeKind, Literal, MatchArm,
+    ArrayEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr, IncludeKind, Literal, MatchArm,
     MethodDecl, MethodSignature, PropertyDecl, Stmt, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind};
@@ -519,7 +519,47 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, String> {
-        let expr = self.parse_or()?;
+        let expr = self.parse_null_coalesce_assign()?;
+
+        // Handle compound assignment operators (+=, -=, *=, /=, %=, .=)
+        let compound_op = if self.match_kind(&TokenKind::PlusEqual) {
+            Some(CompoundAssignOp::Plus)
+        } else if self.match_kind(&TokenKind::MinusEqual) {
+            Some(CompoundAssignOp::Minus)
+        } else if self.match_kind(&TokenKind::MulEqual) {
+            Some(CompoundAssignOp::Mul)
+        } else if self.match_kind(&TokenKind::DivEqual) {
+            Some(CompoundAssignOp::Div)
+        } else if self.match_kind(&TokenKind::ModEqual) {
+            Some(CompoundAssignOp::Mod)
+        } else if self.match_kind(&TokenKind::DotEqual) {
+            Some(CompoundAssignOp::Concat)
+        } else {
+            None
+        };
+
+        if let Some(op) = compound_op {
+            let line = self.previous().line;
+            let value = self.parse_assignment()?;
+            match expr {
+                Expr::Variable(_)
+                | Expr::IndexAccess { .. }
+                | Expr::MemberAccess { .. }
+                | Expr::StaticAccess { .. } => {
+                    return Ok(Expr::CompoundAssign {
+                        target: Box::new(expr),
+                        op,
+                        value: Box::new(value),
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "[Parser Error] Baris {}: Target compound assignment tidak valid",
+                        line
+                    ));
+                }
+            }
+        }
 
         if self.match_kind(&TokenKind::Assign) {
             let line = self.previous().line;
@@ -541,6 +581,80 @@ impl Parser {
                     ));
                 }
             }
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_null_coalesce_assign(&mut self) -> Result<Expr, String> {
+        let expr = self.parse_ternary()?;
+
+        if self.match_kind(&TokenKind::NullCoalesceAssign) {
+            let line = self.previous().line;
+            let value = self.parse_null_coalesce_assign()?;
+            match expr {
+                Expr::Variable(_)
+                | Expr::IndexAccess { .. }
+                | Expr::MemberAccess { .. }
+                | Expr::StaticAccess { .. } => {
+                    return Ok(Expr::CompoundAssign {
+                        target: Box::new(expr),
+                        op: CompoundAssignOp::Coalesce,
+                        value: Box::new(value),
+                    });
+                }
+                _ => {
+                    return Err(format!(
+                        "[Parser Error] Baris {}: Target ??= assignment tidak valid",
+                        line
+                    ));
+                }
+            }
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_ternary(&mut self) -> Result<Expr, String> {
+        let expr = self.parse_elvis()?;
+
+        if self.match_kind(&TokenKind::Ternary) {
+            let then_expr = self.parse_expression()?;
+            self.expect(&TokenKind::Colon, "Diharapkan ':' setelah ekspresi then")?;
+            let else_expr = self.parse_ternary()?;
+            return Ok(Expr::Ternary {
+                condition: Box::new(expr),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            });
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_elvis(&mut self) -> Result<Expr, String> {
+        let expr = self.parse_null_coalesce()?;
+
+        if self.match_kind(&TokenKind::Elvis) {
+            let right = self.parse_elvis()?;
+            return Ok(Expr::Elvis {
+                left: Box::new(expr),
+                right: Box::new(right),
+            });
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_null_coalesce(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_or()?;
+
+        while self.match_kind(&TokenKind::NullCoalesce) {
+            let right = self.parse_or()?;
+            expr = Expr::NullCoalesce {
+                left: Box::new(expr),
+                right: Box::new(right),
+            };
         }
 
         Ok(expr)
@@ -597,7 +711,7 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_term()?;
+        let mut expr = self.parse_spaceship()?;
         loop {
             let op = if self.match_kind(&TokenKind::Lt) {
                 BinaryOp::Lt
@@ -607,10 +721,16 @@ impl Parser {
                 BinaryOp::LtEq
             } else if self.match_kind(&TokenKind::GtEq) {
                 BinaryOp::GtEq
+            } else if self.match_kind(&TokenKind::Instanceof) {
+                let class_name = self.expect_identifier("Diharapkan nama class setelah 'instanceof'")?;
+                return Ok(Expr::Instanceof {
+                    object: Box::new(expr),
+                    class_name,
+                });
             } else {
                 break;
             };
-            let right = self.parse_term()?;
+            let right = self.parse_spaceship()?;
             expr = Expr::Binary {
                 left: Box::new(expr),
                 op,
@@ -620,8 +740,34 @@ impl Parser {
         Ok(expr)
     }
 
-    fn parse_term(&mut self) -> Result<Expr, String> {
+    fn parse_spaceship(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_term()?;
+        while self.match_kind(&TokenKind::Spaceship) {
+            let right = self.parse_term()?;
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op: BinaryOp::Spaceship,
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_power(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_factor()?;
+        while self.match_kind(&TokenKind::Power) {
+            let right = self.parse_factor()?;
+            expr = Expr::Binary {
+                left: Box::new(expr),
+                op: BinaryOp::Power,
+                right: Box::new(right),
+            };
+        }
+        Ok(expr)
+    }
+
+    fn parse_term(&mut self) -> Result<Expr, String> {
+        let mut expr = self.parse_power()?;
         loop {
             let op = if self.match_kind(&TokenKind::Plus) {
                 BinaryOp::Add
@@ -679,14 +825,50 @@ impl Parser {
                 right: Box::new(right),
             });
         }
-        self.parse_postfix()
+        if self.match_kind(&TokenKind::At) {
+            let right = self.parse_unary()?;
+            return Ok(Expr::ErrorSuppress(Box::new(right)));
+        }
+        if self.match_kind(&TokenKind::Increment) {
+            let target = self.parse_unary()?;
+            return Ok(Expr::PreIncrement(Box::new(target)));
+        }
+        if self.match_kind(&TokenKind::Decrement) {
+            let target = self.parse_unary()?;
+            return Ok(Expr::PreDecrement(Box::new(target)));
+        }
+        if self.match_kind(&TokenKind::LParen) {
+            // Check if this is a cast: (type)expr
+            if let TokenKind::Identifier(ref type_name) = self.peek().kind {
+                let type_name = type_name.clone();
+                if matches!(type_name.as_str(), "int" | "float" | "string" | "bool" | "array" | "object") {
+                    self.advance(); // consume type identifier
+                    self.expect(&TokenKind::RParen, "Diharapkan ')' setelah tipe cast")?;
+                    let expr = self.parse_unary()?;
+                    return Ok(Expr::Cast {
+                        target_type: type_name,
+                        expr: Box::new(expr),
+                    });
+                }
+            }
+            // Not a cast, treat as grouping
+            let expr = self.parse_expression()?;
+            self.expect(&TokenKind::RParen, "Diharapkan ')' setelah ekspresi")?;
+            Ok(expr)
+        } else {
+            self.parse_postfix()
+        }
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_primary()?;
 
         loop {
-            if self.match_kind(&TokenKind::LBracket) {
+            if self.match_kind(&TokenKind::Increment) {
+                expr = Expr::PostIncrement(Box::new(expr));
+            } else if self.match_kind(&TokenKind::Decrement) {
+                expr = Expr::PostDecrement(Box::new(expr));
+            } else if self.match_kind(&TokenKind::LBracket) {
                 let index = if self.check(&TokenKind::RBracket) {
                     None
                 } else {
@@ -1092,3 +1274,4 @@ impl Parser {
         self.tokens[self.pos - 1].clone()
     }
 }
+

@@ -1,0 +1,31 @@
+<?radr
+class ProdukController {
+    public function detail($kategori, $id) {
+        return [
+            "status" => "ok",
+            "kategori" => $kategori,
+            "id" => $id
+        ];
+    }
+}
+
+header("Content-Type: application/json");
+
+$controllerName = "ProdukController";
+$action = $_GET["action"];
+
+if (empty($action)) {
+    $action = "detail";
+}
+
+if (class_exists($controllerName)) {
+    $ctrl = new ProdukController();
+    if (method_exists($ctrl, $action)) {
+        $hasil = call_user_func_array([$ctrl, $action], ["kopi", 42]);
+        echo json_encode([
+            "is_obj" => is_object($ctrl),
+            "isset_get" => isset($_GET["action"]),
+            "response" => $hasil
+        ]);
+    }
+}

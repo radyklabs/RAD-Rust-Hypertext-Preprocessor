@@ -1,5 +1,5 @@
 use crate::ast::{
-    BinaryOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, PropertyDecl, Stmt, UnaryOp,
+    BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, PropertyDecl, Stmt, UnaryOp,
 };
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -762,6 +762,162 @@ impl Interpreter {
                 };
                 Ok(Value::Bool(is_empty))
             }
+            // Phase 1 expressions
+            Expr::NullCoalesce { left, right } => {
+                let l = self.eval_expr(left)?;
+                if !matches!(l, Value::Null) {
+                    Ok(l)
+                } else {
+                    self.eval_expr(right)
+                }
+            }
+            Expr::Elvis { left, right } => {
+                let l = self.eval_expr(left)?;
+                if l.is_truthy() {
+                    Ok(l)
+                } else {
+                    self.eval_expr(right)
+                }
+            }
+            Expr::Ternary { condition, then_expr, else_expr } => {
+                let cond = self.eval_expr(condition)?;
+                if cond.is_truthy() {
+                    self.eval_expr(then_expr)
+                } else {
+                    self.eval_expr(else_expr)
+                }
+            }
+            Expr::Instanceof { object, class_name } => {
+                let obj_val = self.eval_expr(object)?;
+                let target_class = self.resolve_class_keyword(class_name)?;
+                let result = match obj_val {
+                    Value::Object(obj_rc) => {
+                        let obj = obj_rc.borrow();
+                        let mut current: Option<String> = Some(obj.class_name.clone());
+                        let mut found = false;
+                        while let Some(cls) = current {
+                            if cls == target_class {
+                                found = true;
+                                break;
+                            }
+                            if let Some(parent) = self.classes.get(&cls).and_then(|c| c.parent.clone()) {
+                                current = Some(parent);
+                            } else {
+                                current = None;
+                            }
+                        }
+                        found
+                    }
+                    _ => false,
+                };
+                Ok(Value::Bool(result))
+            }
+            Expr::Cast { target_type, expr } => {
+                let val = self.eval_expr(expr)?;
+                let t = target_type.to_lowercase();
+                match t.as_str() {
+                    "int" => Ok(Value::Int(val.to_int()?)),
+                    "float" => Ok(Value::Float(val.to_float()?)),
+                    "string" => Ok(Value::String(val.to_radr_string())),
+                    "bool" => Ok(Value::Bool(val.is_truthy())),
+                    "array" => match val {
+                        Value::Array(arr) => Ok(Value::Array(arr)),
+                        _ => {
+                            let mut arr = RadrArray::new();
+                            arr.set(ArrayKey::Int(0), val);
+                            Ok(Value::Array(arr))
+                        }
+                    },
+                    "object" => match val {
+                        Value::Object(obj) => Ok(Value::Object(obj)),
+                        _ => Err("[Runtime Error] Cast ke object hanya dari object".to_string()),
+                    },
+                    _ => Err(format!("[Runtime Error] Tipe cast tidak dikenal: {}", target_type)),
+                }
+            }
+            Expr::PreIncrement(target) => {
+                let val = self.eval_expr(target)?;
+                let new_val = match val {
+                    Value::Int(i) => Value::Int(i + 1),
+                    Value::Float(f) => Value::Float(f + 1.0),
+                    _ => return Err("[Runtime Error] Increment hanya untuk angka".to_string()),
+                };
+                self.assign_target(target, new_val.clone())?;
+                Ok(new_val)
+            }
+            Expr::PreDecrement(target) => {
+                let val = self.eval_expr(target)?;
+                let new_val = match val {
+                    Value::Int(i) => Value::Int(i - 1),
+                    Value::Float(f) => Value::Float(f - 1.0),
+                    _ => return Err("[Runtime Error] Decrement hanya untuk angka".to_string()),
+                };
+                self.assign_target(target, new_val.clone())?;
+                Ok(new_val)
+            }
+            Expr::PostIncrement(target) => {
+                let val = self.eval_expr(target)?;
+                let new_val = match val {
+                    Value::Int(i) => Value::Int(i + 1),
+                    Value::Float(f) => Value::Float(f + 1.0),
+                    _ => return Err("[Runtime Error] Increment hanya untuk angka".to_string()),
+                };
+                self.assign_target(target, new_val)?;
+                Ok(val)
+            }
+            Expr::PostDecrement(target) => {
+                let val = self.eval_expr(target)?;
+                let new_val = match val {
+                    Value::Int(i) => Value::Int(i - 1),
+                    Value::Float(f) => Value::Float(f - 1.0),
+                    _ => return Err("[Runtime Error] Decrement hanya untuk angka".to_string()),
+                };
+                self.assign_target(target, new_val)?;
+                Ok(val)
+            }
+            Expr::CompoundAssign { target, op, value } => {
+                let current = self.eval_expr(target)?;
+                let new_val = self.eval_expr(value)?;
+                let result = match op {
+                    CompoundAssignOp::Plus => self.numeric_op(&current, &new_val, |a, b| a + b, |a, b| a + b)?,
+                    CompoundAssignOp::Minus => self.numeric_op(&current, &new_val, |a, b| a - b, |a, b| a - b)?,
+                    CompoundAssignOp::Mul => self.numeric_op(&current, &new_val, |a, b| a * b, |a, b| a * b)?,
+                    CompoundAssignOp::Div => {
+                        if self.is_zero(&new_val) {
+                            return Err("[Runtime Error] DivisionByZeroError: pembagian dengan nol".to_string());
+                        }
+                        self.numeric_op(&current, &new_val, |a, b| a / b, |a, b| a / b)?
+                    }
+                    CompoundAssignOp::Mod => match (&current, &new_val) {
+                        (Value::Int(a), Value::Int(b)) => {
+                            if *b == 0 {
+                                return Err("[Runtime Error] Modulo dengan nol".to_string());
+                            }
+                            Value::Int(a % b)
+                        }
+                        _ => return Err("[Runtime Error] Operator '%=' membutuhkan integer".to_string()),
+                    },
+                    CompoundAssignOp::Concat => {
+                        let s = format!("{}{}", current.to_radr_string(), new_val.to_radr_string());
+                        Value::String(s)
+                    }
+                    CompoundAssignOp::Coalesce => {
+                        if matches!(current, Value::Null) {
+                            new_val
+                        } else {
+                            current
+                        }
+                    }
+                };
+                self.assign_target(target, result.clone())?;
+                Ok(result)
+            }
+            Expr::ErrorSuppress(expr) => {
+                match self.eval_expr(expr) {
+                    Ok(v) => Ok(v),
+                    Err(_) => Ok(Value::Null),
+                }
+            }
         }
     }
 
@@ -887,6 +1043,19 @@ impl Interpreter {
             BinaryOp::LtEq => self.compare_op(&l, &r, |a, b| a <= b, |a, b| a <= b),
             BinaryOp::GtEq => self.compare_op(&l, &r, |a, b| a >= b, |a, b| a >= b),
             BinaryOp::And | BinaryOp::Or => unreachable!(),
+            BinaryOp::Spaceship => {
+                let cmp = self.compare_values(&l, &r)?;
+                Ok(Value::Int(cmp))
+            }
+            BinaryOp::Power => {
+                match (&l, &r) {
+                    (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.pow(*b as u32))),
+                    (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a.powf(*b))),
+                    (Value::Int(a), Value::Float(b)) => Ok(Value::Float((*a as f64).powf(*b))),
+                    (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a.powf(*b as f64))),
+                    _ => Err("[Runtime Error] Operator '**' membutuhkan tipe numerik".to_string()),
+                }
+            }
         }
     }
 
@@ -2191,6 +2360,51 @@ impl Interpreter {
             _ => {
                 if let (Some(na), Some(nb)) = (to_num(l), to_num(r)) {
                     Ok(Value::Bool(float_cmp(na, nb)))
+                } else {
+                    Err(format!(
+                        "[Runtime Error] Tipe data tidak dapat dibandingkan ({:?} vs {:?})",
+                        l, r
+                    ))
+                }
+            }
+        }
+    }
+
+    fn compare_values(&self, l: &Value, r: &Value) -> Result<i64, String> {
+        let to_num = |v: &Value| -> Option<f64> {
+            match v {
+                Value::Int(i) => Some(*i as f64),
+                Value::Float(f) => Some(*f),
+                Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+                Value::Null => Some(0.0),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+        };
+
+        match (l, r) {
+            (Value::Int(a), Value::Int(b)) => Ok(a.cmp(b) as i64),
+            (Value::Float(a), Value::Float(b)) => {
+                if a < b { Ok(-1) } else if a > b { Ok(1) } else { Ok(0) }
+            }
+            (Value::Int(a), Value::Float(b)) => {
+                let a_f = *a as f64;
+                if a_f < *b { Ok(-1) } else if a_f > *b { Ok(1) } else { Ok(0) }
+            }
+            (Value::Float(a), Value::Int(b)) => {
+                let b_f = *b as f64;
+                if *a < b_f { Ok(-1) } else if *a > b_f { Ok(1) } else { Ok(0) }
+            }
+            (Value::String(a), Value::String(b)) => {
+                if let (Ok(na), Ok(nb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                    if na < nb { Ok(-1) } else if na > nb { Ok(1) } else { Ok(0) }
+                } else {
+                    Ok(a.cmp(b) as i64)
+                }
+            }
+            _ => {
+                if let (Some(na), Some(nb)) = (to_num(l), to_num(r)) {
+                    if na < nb { Ok(-1) } else if na > nb { Ok(1) } else { Ok(0) }
                 } else {
                     Err(format!(
                         "[Runtime Error] Tipe data tidak dapat dibandingkan ({:?} vs {:?})",

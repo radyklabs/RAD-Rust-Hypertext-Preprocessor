@@ -1,0 +1,12 @@
+<?radr
+$k = "123";
+$l = (int)$k;
+echo "Cast int: " . $l . "\n";
+
+$m = 3.14;
+$n = (int)$m;
+echo "Cast float to int: " . $n . "\n";
+
+$o = 42;
+$p = (string)$o;
+echo "Cast int to string: " . $p . "\n";

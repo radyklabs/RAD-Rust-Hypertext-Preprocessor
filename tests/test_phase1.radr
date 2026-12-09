@@ -1,0 +1,63 @@
+<?radr
+// Null coalescing
+$a = null;
+$b = $a ?? "default";
+echo "Null coalesce: $b\n"; // "default"
+
+$c = "value";
+$d = $c ?? "default";
+echo "Null coalesce (non-null): $d\n"; // "value"
+
+// Elvis
+$e = "";
+$f = $e ?: "fallback";
+echo "Elvis (empty): $f\n"; // "fallback"
+
+$g = "hello";
+$h = $g ?: "fallback";
+echo "Elvis (truthy): $h\n"; // "hello"
+
+// Ternary
+$i = 10;
+$j = $i > 5 ? "big" : "small";
+echo "Ternary: $j\n"; // "big"
+
+// Spaceship
+echo "Spaceship: " . (1 <=> 2) . "\n"; // -1
+echo "Spaceship: " . (2 <=> 2) . "\n"; // 0
+echo "Spaceship: " . (3 <=> 2) . "\n"; // 1
+
+// Instanceof
+class A {}
+class B extends A {}
+$obj = new B();
+echo "instanceof A: " . ($obj instanceof A ? "true" : "false") . "\n"; // true
+echo "instanceof B: " . ($obj instanceof B ? "true" : "false") . "\n"; // true
+
+// Casts
+$k = "123";
+$l = (int)$k;
+echo "Cast int: $l\n"; // 123
+
+$m = 3.14;
+$n = (int)$m;
+echo "Cast float to int: $n\n"; // 3
+
+$o = 42;
+$p = (string)$o;
+echo "Cast int to string: $p\n"; // "42"
+
+// Pre/post increment
+$q = 5;
+echo "Pre-inc: " . ++$q . "\n"; // 6
+echo "Post-inc: " . $q++ . "\n"; // 6
+echo "After post: $q\n"; // 7
+
+$r = 10;
+echo "Pre-dec: " . --$r . "\n"; // 9
+echo "Post-dec: " . $r-- . "\n"; // 9
+echo "After post: $r\n"; // 8
+
+// Error suppress
+$s = @(1 / 0);
+echo "Error suppress: " . ($s === null ? "null" : "not null") . "\n"; // null

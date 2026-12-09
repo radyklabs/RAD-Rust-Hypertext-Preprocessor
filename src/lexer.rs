@@ -52,6 +52,23 @@ pub enum TokenKind {
     Pipe, // | (untuk union catch)
     Isset,
     Empty,
+    // Phase 1 operators
+    At,           // @
+    NullCoalesce, // ??
+    NullCoalesceAssign, // ??=
+    Ternary,      // ?
+    Elvis,        // ?:
+    Spaceship,    // <=>
+    Power,        // **
+    PlusEqual,    // +=
+    MinusEqual,   // -=
+    MulEqual,     // *=
+    DivEqual,     // /=
+    ModEqual,     // %=
+    DotEqual,     // .=
+    Increment,    // ++
+    Decrement,    // --
+    Instanceof,   // instanceof
 
     // Operator & Simbol
     Assign,       // =
@@ -212,18 +229,56 @@ impl Lexer {
                     TokenKind::Colon
                 }
             }
-            '+' => TokenKind::Plus,
+            '+' => {
+                if self.match_char('+') {
+                    TokenKind::Increment
+                } else if self.match_char('=') {
+                    TokenKind::PlusEqual
+                } else {
+                    TokenKind::Plus
+                }
+            }
             '-' => {
-                if self.match_char('>') {
+                if self.match_char('-') {
+                    TokenKind::Decrement
+                } else if self.match_char('=') {
+                    TokenKind::MinusEqual
+                } else if self.match_char('>') {
                     TokenKind::ThinArrow
                 } else {
                     TokenKind::Minus
                 }
             }
-            '*' => TokenKind::Star,
-            '/' => TokenKind::Slash,
-            '%' => TokenKind::Percent,
-            '.' => TokenKind::Dot,
+            '*' => {
+                if self.match_char('*') {
+                    TokenKind::Power
+                } else if self.match_char('=') {
+                    TokenKind::MulEqual
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '/' => {
+                if self.match_char('=') {
+                    TokenKind::DivEqual
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            '%' => {
+                if self.match_char('=') {
+                    TokenKind::ModEqual
+                } else {
+                    TokenKind::Percent
+                }
+            }
+            '.' => {
+                if self.match_char('=') {
+                    TokenKind::DotEqual
+                } else {
+                    TokenKind::Dot
+                }
+            }
             '=' => {
                 if self.match_char('=') {
                     if self.match_char('=') {
@@ -248,9 +303,27 @@ impl Lexer {
                     TokenKind::Bang
                 }
             }
+            '@' => TokenKind::At,
+            '?' => {
+                if self.match_char('?') {
+                    if self.match_char('=') {
+                        TokenKind::NullCoalesceAssign
+                    } else {
+                        TokenKind::NullCoalesce
+                    }
+                } else if self.match_char(':') {
+                    TokenKind::Elvis
+                } else {
+                    TokenKind::Ternary
+                }
+            }
             '<' => {
                 if self.match_char('=') {
-                    TokenKind::LtEq
+                    if self.match_char('>') {
+                        TokenKind::Spaceship
+                    } else {
+                        TokenKind::LtEq
+                    }
                 } else {
                     TokenKind::Lt
                 }
@@ -352,6 +425,7 @@ impl Lexer {
             "throw" => TokenKind::Throw,
             "isset" => TokenKind::Isset,
             "empty" => TokenKind::Empty,
+            "instanceof" => TokenKind::Instanceof,
             _ => TokenKind::Identifier(word),
         }
     }

@@ -145,4 +145,28 @@ impl Value {
             _ => Err("Tipe data tidak valid sebagai key array".to_string()),
         }
     }
+
+    pub fn to_int(&self) -> Result<i64, String> {
+        match self {
+            Value::Int(i) => Ok(*i),
+            Value::Float(f) => Ok(*f as i64),
+            Value::String(s) => s.trim().parse::<i64>().map_err(|_| format!("[Runtime Error] Tidak bisa konversi '{}' ke int", s)),
+            Value::Bool(true) => Ok(1),
+            Value::Bool(false) => Ok(0),
+            Value::Null => Ok(0),
+            _ => Err("[Runtime Error] Tipe tidak bisa dikonversi ke int".to_string()),
+        }
+    }
+
+    pub fn to_float(&self) -> Result<f64, String> {
+        match self {
+            Value::Int(i) => Ok(*i as f64),
+            Value::Float(f) => Ok(*f),
+            Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("[Runtime Error] Tidak bisa konversi '{}' ke float", s)),
+            Value::Bool(true) => Ok(1.0),
+            Value::Bool(false) => Ok(0.0),
+            Value::Null => Ok(0.0),
+            _ => Err("[Runtime Error] Tipe tidak bisa dikonversi ke float".to_string()),
+        }
+    }
 }

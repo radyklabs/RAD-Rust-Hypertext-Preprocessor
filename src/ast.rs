@@ -109,22 +109,35 @@ pub enum UnaryOp {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BinaryOp {
-    Add,         // +
-    Sub,         // -
-    Mul,         // *
-    Div,         // /
-    Mod,         // %
-    Concat,      // .
-    Eq,          // ==
-    StrictEq,    // ===
-    NotEq,       // !=
-    StrictNotEq, // !==
-    Lt,          // <
-    Gt,          // >
-    LtEq,        // <=
-    GtEq,        // >=
-    And,         // &&
-    Or,          // ||
+    Add,              // +
+    Sub,              // -
+    Mul,              // *
+    Div,              // /
+    Mod,              // %
+    Concat,           // .
+    Eq,               // ==
+    StrictEq,         // ===
+    NotEq,            // !=
+    StrictNotEq,      // !==
+    Lt,               // <
+    Gt,               // >
+    LtEq,             // <=
+    GtEq,             // >=
+    And,              // &&
+    Or,               // ||
+    Spaceship,        // <=>
+    Power,            // **
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompoundAssignOp {
+    Plus,       // +=
+    Minus,      // -=
+    Mul,        // *=
+    Div,        // /=
+    Mod,        // %=
+    Concat,     // .=
+    Coalesce,   // ??=
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,4 +223,36 @@ pub enum Expr {
     },
     Isset(Vec<Expr>),
     Empty(Box<Expr>),
+    // Phase 1 expressions
+    NullCoalesce {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Elvis {
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Ternary {
+        condition: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    Instanceof {
+        object: Box<Expr>,
+        class_name: String,
+    },
+    Cast {
+        target_type: String,
+        expr: Box<Expr>,
+    },
+    PreIncrement(Box<Expr>),
+    PreDecrement(Box<Expr>),
+    PostIncrement(Box<Expr>),
+    PostDecrement(Box<Expr>),
+    CompoundAssign {
+        target: Box<Expr>,
+        op: CompoundAssignOp,
+        value: Box<Expr>,
+    },
+    ErrorSuppress(Box<Expr>),
 }

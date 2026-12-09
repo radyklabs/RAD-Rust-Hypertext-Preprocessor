@@ -1,0 +1,33 @@
+<?radr
+// Casts with concatenation
+$k = "123";
+$l = (int)$k;
+echo "Cast int: " . $l . "\n"; // 123
+
+$m = 3.14;
+$n = (int)$m;
+echo "Cast float to int: " . $n . "\n"; // 3
+
+$o = 42;
+$p = (string)$o;
+echo "Cast int to string: " . $p . "\n"; // "42"
+
+// bool cast
+$q = 1;
+$r = (bool)$q;
+echo "Cast int to bool: " . ($r ? "true" : "false") . "\n"; // true
+
+$s = 0;
+$t = (bool)$s;
+echo "Cast 0 to bool: " . ($t ? "true" : "false") . "\n"; // false
+
+// array cast
+$u = "hello";
+$v = (array)$u;
+echo "Cast string to array: " . count($v) . "\n"; // 1
+
+// object cast
+class Test {}
+$w = new Test();
+$x = (object)$w;
+echo "Cast object to object: " . ($x === $w ? "same" : "different") . "\n"; // same

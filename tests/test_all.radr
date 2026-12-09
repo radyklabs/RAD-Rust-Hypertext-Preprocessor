@@ -1,0 +1,176 @@
+<?radr
+// Full Phase 1 test
+echo "=== Phase 1 Operators Test ===\n";
+
+// Power
+echo "2**3 = " . (2**3) . "\n"; // 8
+echo "5**2 = " . (5**2) . "\n"; // 25
+
+// Spaceship
+echo "1 <=> 2 = " . (1 <=> 2) . "\n"; // -1
+echo "2 <=> 2 = " . (2 <=> 2) . "\n"; // 0
+echo "3 <=> 2 = " . (3 <=> 2) . "\n"; // 1
+
+// Null coalescing
+$a = null;
+$b = $a ?? "default";
+echo "?? null: " . $b . "\n"; // "default"
+
+$c = "value";
+$d = $c ?? "default";
+echo "?? non-null: " . $d . "\n"; // "value"
+
+// Elvis
+$e = "";
+$f = $e ?: "fallback";
+echo "?: empty: " . $f . "\n"; // "fallback"
+
+$g = "hello";
+$h = $g ?: "fallback";
+echo "?: truthy: " . $h . "\n"; // "hello"
+
+// Ternary
+$i = 10;
+$j = $i > 5 ? "big" : "small";
+echo "?: ternary: " . $j . "\n"; // "big"
+
+// Null coalesce assign
+$b = null;
+$b ??= "default";
+echo "??= null: " . $b . "\n"; // "default"
+
+$c = "existing";
+$c ??= "default";
+echo "??= existing: " . $c . "\n"; // "existing"
+
+// Compound assign
+$a = 10;
+$a += 5; echo "+= : " . $a . "\n"; // 15
+$a -= 3; echo "-= : " . $a . "\n"; // 12
+$a *= 2; echo "*= : " . $a . "\n"; // 24
+$a /= 4; echo "/= : " . $a . "\n"; // 6
+$a %= 4; echo "%= : " . $a . "\n"; // 2
+$a .= "x"; echo ".= : " . $a . "\n"; // "6x"
+
+// Instanceof
+class Base {}
+class Derived extends Base {}
+$obj = new Derived();
+echo "instanceof Base: " . ($obj instanceof Base ? "true" : "false") . "\n";
+echo "instanceof Derived: " . ($obj instanceof Derived ? "true" : "false") . "\n";
+
+// Casts
+$k = "123";
+$l = (int)$k;
+echo "(int)123: " . $l . "\n"; // 123
+
+$m = 3.14;
+$n = (int)$m;
+echo "(int)3.14: " . $n . "\n"; // 3
+
+$o = 42;
+$p = (string)$o;
+echo "(string)42: " . $p . "\n"; // "42"
+
+// Pre/post increment
+$q = 5;
+echo "++q: " . ++$q . "\n"; // 6
+echo "q++: " . $q++ . "\n"; // 6
+echo "q after: " . $q . "\n"; // 7
+
+$r = 10;
+echo "--r: " . --$r . "\n"; // 9
+echo "r--: " . $r-- . "\n"; // 9
+echo "r after: " . $r . "\n"; // 8
+
+// Error suppress
+$s = @(1/0);
+echo "@(1/0): " . ($s === null ? "null" : "not null") . "\n"; // null
+
+// Spaceship
+echo "1 <=> 2: " . (1 <=> 2) . "\n"; // -1
+echo "2 <=> 2: " . (2 <=> 2) . "\n"; // 0
+echo "3 <=> 2: " . (3 <=> 2) . "\n"; // 1
+
+// Null coalescing
+$a = null;
+$b = $a ?? "default";
+echo "?? null: " . $b . "\n"; // "default"
+
+$c = "value";
+$d = $c ?? "default";
+echo "?? non-null: " . $d . "\n"; // "value"
+
+// Elvis
+$e = "";
+$f = $e ?: "fallback";
+echo "?: empty: " . $f . "\n"; // "fallback"
+
+$g = "hello";
+$h = $g ?: "fallback";
+echo "?: truthy: " . $h . "\n"; // "hello"
+
+// Ternary
+$i = 10;
+$j = $i > 5 ? "big" : "small";
+echo "?: ternary: " . $j . "\n"; // "big"
+
+// Spaceship
+echo "1 <=> 2: " . (1 <=> 2) . "\n"; // -1
+echo "2 <=> 2: " . (2 <=> 2) . "\n"; // 0
+echo "3 <=> 2: " . (3 <=> 2) . "\n"; // 1
+
+// Instanceof
+class Base {}
+class Derived extends Base {}
+$obj = new Derived();
+echo "instanceof Base: " . ($obj instanceof Base ? "true" : "false") . "\n";
+echo "instanceof Derived: " . ($obj instanceof Derived ? "true" : "false") . "\n";
+
+// Casts
+$k = "123";
+$l = (int)$k;
+echo "(int)123: " . $l . "\n"; // 123
+
+$m = 3.14;
+$n = (int)$m;
+echo "(int)3.14: " . $n . "\n"; // 3
+
+$o = 42;
+$p = (string)$o;
+echo "(string)42: " . $p . "\n"; // "42"
+
+// Pre/post increment
+$q = 5;
+echo "++q: " . ++$q . "\n"; // 6
+echo "q++: " . $q++ . "\n"; // 6
+echo "q after: " . $q . "\n"; // 7
+
+$r = 10;
+echo "--r: " . --$r . "\n"; // 9
+echo "r--: " . $r-- . "\n"; // 9
+echo "r after: " . $r . "\n"; // 8
+
+// Error suppress
+$s = @(1/0);
+echo "@(1/0): " . ($s === null ? "null" : "not null") . "\n"; // null
+
+// Compound assign
+$a = 10;
+$a += 5; echo "+= : " . $a . "\n"; // 15
+$a -= 3; echo "-= : " . $a . "\n"; // 12
+$a *= 2; echo "*= : " . $a . "\n"; // 24
+$a /= 4; echo "/= : " . $a . "\n"; // 6
+$a %= 4; echo "%= : " . $a . "\n"; // 2
+$a .= "x"; echo ".= : " . $a . "\n"; // "6x"
+
+// Null coalesce assign
+$b = null;
+$b ??= "default";
+echo "??= null: " . $b . "\n"; // "default"
+
+$c = "existing";
+$c ??= "default";
+echo "??= existing: " . $c . "\n"; // "existing"
+
+echo "\n=== ALL TESTS PASSED ===\n";

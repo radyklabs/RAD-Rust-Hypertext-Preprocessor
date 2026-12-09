@@ -1,0 +1,18 @@
+<?radr
+// Compound assign
+$a = 10;
+$a += 5; echo "+= : " . $a . "\n"; // 15
+$a -= 3; echo "-= : " . $a . "\n"; // 12
+$a *= 2; echo "*= : " . $a . "\n"; // 24
+$a /= 4; echo "/= : " . $a . "\n"; // 6
+$a %= 4; echo "%= : " . $a . "\n"; // 2
+$a .= "x"; echo ".= : " . $a . "\n"; // "6x"
+
+// Null coalesce assign
+$b = null;
+$b ??= "default";
+echo "??= null: " . $b . "\n"; // "default"
+
+$c = "existing";
+$c ??= "default";
+echo "??= existing: " . $c . "\n"; // "existing"

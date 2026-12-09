@@ -1,0 +1,49 @@
+<?radr
+// Compound assign
+$a = 10;
+$a += 5; echo "+= : $a\n"; // 15
+$a -= 3; echo "-= : $a\n"; // 12
+$a *= 2; echo "*= : $a\n"; // 24
+$a /= 4; echo "/= : $a\n"; // 6
+$a %= 4; echo "%= : $a\n"; // 2
+$a .= "x"; echo ".= : $a\n"; // "6x"
+
+// Null coalesce assign
+$b = null;
+$b ??= "default";
+echo "??= null: $b\n"; // "default"
+
+$c = "existing";
+$c ??= "default";
+echo "??= existing: $c\n"; // "existing"
+
+// Power
+echo "2**3: " . (2**3) . "\n"; // 8
+echo "5**2: " . (5**2) . "\n"; // 25
+
+// Spaceship
+echo "1 <=> 2: " . (1 <=> 2) . "\n"; // -1
+echo "2 <=> 2: " . (2 <=> 2) . "\n"; // 0
+echo "3 <=> 2: " . (3 <=> 2) . "\n"; // 1
+
+// Instanceof
+class Base {}
+class Derived extends Base {}
+$obj = new Derived();
+echo "instanceof Base: " . ($obj instanceof Base ? "true" : "false") . "\n";
+echo "instanceof Derived: " . ($obj instanceof Derived ? "true" : "false") . "\n";
+
+// Error suppress
+$err = @(1/0);
+echo "Error suppress: " . ($err === null ? "null" : "not null") . "\n";
+
+// Pre/post inc/dec
+$x = 5;
+echo "++x: " . ++$x . "\n"; // 6
+echo "x++: " . $x++ . "\n"; // 6
+echo "x after: $x\n"; // 7
+
+$y = 10;
+echo "--y: " . --$y . "\n"; // 9
+echo "y--: " . $y-- . "\n"; // 9
+echo "y after: $y\n"; // 8
