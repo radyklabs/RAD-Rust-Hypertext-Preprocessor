@@ -614,13 +614,28 @@ impl Parser {
         let bytes = s.as_bytes();
         while i < bytes.len() {
             let c = bytes[i] as char;
-            if c.is_ascii_alphabetic() || c == '_' {
+                if c == '$' {
+                    // Already a variable reference, copy as-is
+                    out.push('$');
+                    i += 1;
+                    // Copy the identifier part
+                    while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                } else if c.is_ascii_alphabetic() || c == '_' {
                 let start = i;
                 while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let ident = &s[start..i];
-                if keywords.contains(&ident) {
+                    // Peek ahead to see if this is a function call (followed by '(')
+                    let mut j = i;
+                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                        j += 1;
+                    }
+                    let is_func_call = j < bytes.len() && bytes[j] == b'(';
+                    if keywords.contains(&ident) || is_func_call {
                     out.push_str(ident);
                 } else {
                     out.push('$');

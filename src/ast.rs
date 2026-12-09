@@ -181,6 +181,8 @@ pub enum Expr {
         callee: String,
         args: Vec<Expr>,
     },
+    /// `"..."` dengan interpolasi: `"Halo $name"` → `[Lit("Halo "), Variable("name")]`.
+    InterpolatedString(Vec<Expr>),
     Array(Vec<ArrayEntry>),
     IndexAccess {
         target: Box<Expr>,
