@@ -1432,6 +1432,134 @@ impl Interpreter {
                 }
             }
 
+            // --- PHP 8.1+ String Functions ---
+            "strpos" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] strpos() butuh 2 argumen ($haystack, $needle)".to_string());
+                }
+                let haystack = args[0].to_radr_string();
+                let needle = args[1].to_radr_string();
+                let offset = args.get(2).and_then(|v| v.to_radr_string().parse::<usize>().ok()).unwrap_or(0);
+                if let Some(pos) = haystack[offset..].find(&needle) {
+                    Ok(Some(Value::Int((pos + offset) as i64)))
+                } else {
+                    Ok(Some(Value::Bool(false)))
+                }
+            }
+            "strrpos" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] strrpos() butuh 2 argumen ($haystack, $needle)".to_string());
+                }
+                let haystack = args[0].to_radr_string();
+                let needle = args[1].to_radr_string();
+                let offset = args.get(2).and_then(|v| v.to_radr_string().parse::<usize>().ok()).unwrap_or(0);
+                let search_area = if offset > 0 { &haystack[..haystack.len().saturating_sub(offset)] } else { &haystack };
+                if let Some(pos) = search_area.rfind(&needle) {
+                    Ok(Some(Value::Int(pos as i64)))
+                } else {
+                    Ok(Some(Value::Bool(false)))
+                }
+            }
+            "stripos" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] stripos() butuh 2 argumen ($haystack, $needle)".to_string());
+                }
+                let haystack = args[0].to_radr_string().to_lowercase();
+                let needle = args[1].to_radr_string().to_lowercase();
+                let offset = args.get(2).and_then(|v| v.to_radr_string().parse::<usize>().ok()).unwrap_or(0);
+                if let Some(pos) = haystack[offset..].find(&needle) {
+                    Ok(Some(Value::Int((pos + offset) as i64)))
+                } else {
+                    Ok(Some(Value::Bool(false)))
+                }
+            }
+            "substr" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] substr() butuh 2 argumen ($string, $offset)".to_string());
+                }
+                let string = args[0].to_radr_string();
+                let offset = args[1].to_radr_string().parse::<isize>().unwrap_or(0);
+                let length = args.get(2).and_then(|v| v.to_radr_string().parse::<usize>().ok());
+                let chars: Vec<char> = string.chars().collect();
+                let len = chars.len() as isize;
+                let start = if offset < 0 { (len + offset).max(0) as usize } else { offset as usize };
+                let end = match length {
+                    Some(l) => (start + l).min(chars.len()),
+                    None => chars.len(),
+                };
+                if start >= chars.len() {
+                    Ok(Some(Value::String(String::new())))
+                } else {
+                    Ok(Some(Value::String(chars[start..end].iter().collect())))
+                }
+            }
+            "str_contains" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] str_contains() butuh 2 argumen ($haystack, $needle)".to_string());
+                }
+                let haystack = args[0].to_radr_string();
+                let needle = args[1].to_radr_string();
+                Ok(Some(Value::Bool(haystack.contains(&needle))))
+            }
+            "str_starts_with" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] str_starts_with() butuh 2 argumen ($haystack, $needle)".to_string());
+                }
+                let haystack = args[0].to_radr_string();
+                let needle = args[1].to_radr_string();
+                Ok(Some(Value::Bool(haystack.starts_with(&needle))))
+            }
+            "str_ends_with" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] str_ends_with() butuh 2 argumen ($haystack, $needle)".to_string());
+                }
+                let haystack = args[0].to_radr_string();
+                let needle = args[1].to_radr_string();
+                Ok(Some(Value::Bool(haystack.ends_with(&needle))))
+            }
+            "htmlspecialchars" => {
+                let string = args.first().ok_or("[Runtime Error] htmlspecialchars() butuh 1 argumen")?.to_radr_string();
+                let mut out = String::with_capacity(string.len());
+                for c in string.chars() {
+                    match c {
+                        '&' => out.push_str("&amp;"),
+                        '"' => out.push_str("&quot;"),
+                        '\'' => out.push_str("&#039;"),
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        _ => out.push(c),
+                    }
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "strip_tags" => {
+                let string = args.first().ok_or("[Runtime Error] strip_tags() butuh 1 argumen")?.to_radr_string();
+                let allowed = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let mut out = String::with_capacity(string.len());
+                let mut in_tag = false;
+                let mut tag_buffer = String::new();
+                for c in string.chars() {
+                    if c == '<' {
+                        in_tag = true;
+                        tag_buffer.clear();
+                        tag_buffer.push(c);
+                    } else if c == '>' && in_tag {
+                        in_tag = false;
+                        tag_buffer.push(c);
+                        // Check if tag is allowed
+                        let tag_name = tag_buffer[1..tag_buffer.len()-1].split_whitespace().next().unwrap_or("");
+                        if !allowed.is_empty() && allowed.contains(tag_name) {
+                            out.push_str(&tag_buffer);
+                        }
+                    } else if in_tag {
+                        tag_buffer.push(c);
+                    } else {
+                        out.push(c);
+                    }
+                }
+                Ok(Some(Value::String(out)))
+            }
+
             // --- SQLite Database Functions ---
             "db_connect" => {
                 let path = args
@@ -1622,6 +1750,7 @@ impl Interpreter {
                 let builtins = [
                     "strlen", "str_replace", "strtolower", "strtoupper", "trim", "explode",
                     "implode", "substr", "str_contains", "str_starts_with", "str_ends_with",
+                    "strpos", "strrpos", "stripos", "htmlspecialchars", "strip_tags",
                     "count", "array_push", "array_pop", "array_merge", "array_keys",
                     "array_values", "in_array", "array_key_exists", "json_encode", "json_decode",
                     "json_validate", "header", "http_response_code", "db_connect", "db_exec",
