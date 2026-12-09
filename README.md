@@ -1,14 +1,11 @@
 # RADRust (`radr`)
 
-[![Crates.io](https://img.shields.io/crates/v/radr?style=flat-square&logo=rust)](https://crates.io/crates/radr)
-[![Crates.io Downloads](https://img.shields.io/crates/d/radr?style=flat-square&logo=rust)](https://crates.io/crates/radr)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
-[![Rust Version](https://img.shields.io/badge/rust-1.85+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.85+-orange.svg?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Edition](https://img.shields.io/badge/edition-2024-blue.svg?style=flat-square&logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/radyklabs/RADRust/ci.yml?branch=main&style=flat-square&logo=github-actions)](https://github.com/radyklabs/RADRust/actions)
-[![Code Coverage](https://img.shields.io/codecov/c/github/radyklabs/RADRust?style=flat-square&logo=codecov)](https://codecov.io/gh/radyklabs/RADRust)
-[![Security Audit](https://img.shields.io/badge/security-audit-green?style=flat-square&logo=rustsec)](https://github.com/radyklabs/RADRust/security)
-[![Dependency Status](https://img.shields.io/badge/dependencies-up%20to%20date-brightgreen?style=flat-square&logo=dependabot)](https://github.com/radyklabs/RADRust/network/dependencies)
+[![Status](https://img.shields.io/badge/status-phase%201%20in%20progress-blue?style=flat-square)](docs/ROADMAP.md)
+[![GitHub Stars](https://img.shields.io/github/stars/radyklabs/RADRust?style=flat-square&logo=github)](https://github.com/radyklabs/RADRust/stargazers)
+[![GitHub Issues](https://img.shields.io/github/issues/radyklabs/RADRust?style=flat-square&logo=github)](https://github.com/radyklabs/RADRust/issues)
 
 ---
 

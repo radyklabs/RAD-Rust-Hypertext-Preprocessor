@@ -2,7 +2,7 @@
 pub enum Stmt {
     RawHtml(String),
     Echo(Vec<Expr>),
-    ExprStmt(Expr),
+    ExprEval(Expr),
     If {
         condition: Expr,
         then_branch: Vec<Stmt>,

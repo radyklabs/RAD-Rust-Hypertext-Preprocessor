@@ -98,14 +98,14 @@ impl Interpreter {
                 is_static: false,
                 params: vec!["message".to_string(), "code".to_string()],
                 body: vec![
-                    Stmt::ExprStmt(Expr::Assign {
+                    Stmt::ExprEval(Expr::Assign {
                         target: Box::new(Expr::MemberAccess {
                             object: Box::new(Expr::Variable("this".to_string())),
                             member: "message".to_string(),
                         }),
                         value: Box::new(Expr::Variable("message".to_string())),
                     }),
-                    Stmt::ExprStmt(Expr::Assign {
+                    Stmt::ExprEval(Expr::Assign {
                         target: Box::new(Expr::MemberAccess {
                             object: Box::new(Expr::Variable("this".to_string())),
                             member: "code".to_string(),
@@ -221,7 +221,7 @@ impl Interpreter {
                 }
                 Ok(ControlFlow::None)
             }
-            Stmt::ExprStmt(expr) => {
+            Stmt::ExprEval(expr) => {
                 if let Expr::Die(msg_opt) = expr {
                     if let Some(msg_expr) = msg_opt {
                         match self.eval_expr(msg_expr) {
@@ -450,11 +450,10 @@ impl Interpreter {
                     let val_opt = match (&backed_type, &c.value) {
                         (Some(expected_type), Some(expr)) => {
                             let v = self.eval_expr(expr)?;
-                            let valid = match (expected_type.as_str(), &v) {
-                                ("string", Value::String(_)) => true,
-                                ("int", Value::Int(_)) => true,
-                                _ => false,
-                            };
+                            let valid = matches!(
+                                (expected_type.as_str(), &v),
+                                ("string", Value::String(_)) | ("int", Value::Int(_))
+                            );
                             if !valid {
                                 return Err(format!(
                                     "[Fatal Error] Case '{}::{}' harus bertipe {}",
@@ -1088,12 +1087,12 @@ impl Interpreter {
         if p.is_absolute() {
             return p.to_path_buf();
         }
-        if let Some(ref curr) = self.current_file {
-            if let Some(parent) = curr.parent() {
-                let candidate = parent.join(p);
-                if candidate.exists() {
-                    return candidate;
-                }
+        if let Some(ref curr) = self.current_file
+            && let Some(parent) = curr.parent()
+        {
+            let candidate = parent.join(p);
+            if candidate.exists() {
+                return candidate;
             }
         }
         p.to_path_buf()
@@ -1132,7 +1131,7 @@ impl Interpreter {
                         self.call_instance_method(items[0].clone(), &method_name, args)
                     }
                     Value::String(cls_name) => {
-                        self.call_static_method(&cls_name, &method_name, args)
+                        self.call_static_method(cls_name, &method_name, args)
                     }
                     _ => Err("[Runtime Error] Target callable array tidak valid".to_string()),
                 }
@@ -1159,10 +1158,8 @@ impl Interpreter {
                 Ok(Some(Value::Null))
             }
             "http_response_code" => {
-                if let Some(code_val) = args.first() {
-                    if let Value::Int(code) = code_val {
-                        self.response_status = *code as u16;
-                    }
+                if let Some(Value::Int(code)) = args.first() {
+                    self.response_status = *code as u16;
                 }
                 Ok(Some(Value::Int(self.response_status as i64)))
             }
@@ -1594,7 +1591,7 @@ impl Interpreter {
                                     .find_method_in_hierarchy(&obj.borrow().class_name, &method)
                                     .is_some(),
                                 Value::String(cls) => {
-                                    self.find_method_in_hierarchy(&cls, &method).is_some()
+                                    self.find_method_in_hierarchy(cls, &method).is_some()
                                 }
                                 _ => false,
                             }
@@ -1661,7 +1658,7 @@ impl Interpreter {
                     }
                     Value::String(cls) => {
                         self.static_props.contains_key(&(cls.clone(), prop_name.clone()))
-                            || self.classes.get(cls).map_or(false, |def| {
+                            || self.classes.get(cls).is_some_and(|def| {
                                 def.properties.iter().any(|p| p.name == prop_name)
                             })
                     }
@@ -1943,10 +1940,10 @@ impl Interpreter {
                 })?;
 
                 for c in &enum_def.cases {
-                    if let Some(ref backed) = c.backed_value {
-                        if self.is_strict_equal(needle, backed) {
-                            return Ok(Value::EnumCase(c.clone()));
-                        }
+                    if let Some(ref backed) = c.backed_value
+                        && self.is_strict_equal(needle, backed)
+                    {
+                        return Ok(Value::EnumCase(c.clone()));
                     }
                 }
 
@@ -2013,8 +2010,8 @@ impl Interpreter {
         let mut cursor = Some(start_class.to_string());
         while let Some(curr) = cursor {
             let key = (curr.clone(), member.to_string());
-            if self.static_props.contains_key(&key) {
-                self.static_props.insert(key, val);
+            if let Some(slot) = self.static_props.get_mut(&key) {
+                *slot = val;
                 return Ok(());
             }
             cursor = self.classes.get(&curr).and_then(|d| d.parent.clone());
@@ -2521,3 +2518,4 @@ impl Interpreter {
         }
     }
 }
+

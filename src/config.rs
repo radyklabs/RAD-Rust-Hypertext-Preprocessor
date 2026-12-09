@@ -129,10 +129,10 @@ impl RadrConfig {
         if p.is_absolute() || p.exists() {
             return p;
         }
-        if let Ok(exe_path) = env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                return exe_dir.join(p);
-            }
+        if let Ok(exe_path) = env::current_exe()
+            && let Some(exe_dir) = exe_path.parent()
+        {
+            return exe_dir.join(p);
         }
         p
     }

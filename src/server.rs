@@ -81,10 +81,8 @@ pub fn start_background_server(host: &str, port: u16, root_dir: &Path) -> Result
 
     let root_clone = root_dir.to_path_buf();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            if let Ok(stream) = stream {
-                let _ = handle_connection(stream, &root_clone);
-            }
+        for stream in listener.incoming().flatten() {
+            let _ = handle_connection(stream, &root_clone);
         }
     });
 
@@ -265,6 +263,8 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
+type WebExecResult = Result<(u16, Vec<(String, String)>, String), String>;
+
 fn execute_radr_web(
     source: &str,
     script_path: &Path,
@@ -272,7 +272,7 @@ fn execute_radr_web(
     post_vars: RadrArray,
     request_vars: RadrArray,
     server_vars: RadrArray,
-) -> Result<(u16, Vec<(String, String)>, String), String> {
+) -> WebExecResult {
     let mut lexer = Lexer::new(source);
     let tokens = lexer.tokenize()?;
 
@@ -352,14 +352,14 @@ fn url_decode(input: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(byte_val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(byte_val);
-                    i += 3;
-                    continue;
-                }
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(byte_val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(byte_val);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

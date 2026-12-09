@@ -48,7 +48,7 @@ impl Parser {
             _ => {
                 let expr = self.parse_expression()?;
                 self.consume_semicolon()?;
-                Ok(Stmt::ExprStmt(expr))
+                Ok(Stmt::ExprEval(expr))
             }
         }
     }
@@ -1274,4 +1274,5 @@ impl Parser {
         self.tokens[self.pos - 1].clone()
     }
 }
+
 

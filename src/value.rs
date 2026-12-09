@@ -53,10 +53,10 @@ impl RadrArray {
     }
 
     pub fn set(&mut self, key: ArrayKey, value: Value) {
-        if let ArrayKey::Int(i) = key {
-            if i >= self.next_index {
-                self.next_index = i + 1;
-            }
+        if let ArrayKey::Int(i) = key
+            && i >= self.next_index
+        {
+            self.next_index = i + 1;
         }
         if let Some((_, existing_val)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
             *existing_val = value;
