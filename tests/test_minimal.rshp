@@ -1,0 +1,3 @@
+<?rshp
+$name = "World";
+echo "Hi $name!";
