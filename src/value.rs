@@ -10,6 +10,28 @@ pub enum ArrayKey {
     Str(String),
 }
 
+/// PHP cast semantics: leading numeric portion of a string, else `None`.
+fn numeric_prefix(s: &str) -> Option<f64> {
+    let t = s.trim_start();
+    let mut end = t.len();
+    let mut seen_digit = false;
+    for (i, c) in t.char_indices() {
+        match c {
+            '+' | '-' if !seen_digit && i == 0 => {}
+            '0'..='9' => seen_digit = true,
+            '.' | 'e' | 'E' if seen_digit => {}
+            _ => {
+                end = i;
+                break;
+            }
+        }
+    }
+    if !seen_digit {
+        return None;
+    }
+    t[..end].parse::<f64>().ok()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadrObject {
     pub class_name: String,
@@ -157,7 +179,7 @@ impl Value {
         match self {
             Value::Int(i) => Ok(*i),
             Value::Float(f) => Ok(*f as i64),
-            Value::String(s) => s.trim().parse::<i64>().map_err(|_| format!("[Runtime Error] Tidak bisa konversi '{}' ke int", s)),
+            Value::String(s) => Ok(numeric_prefix(s).map_or(0, |n| n as i64)),
             Value::Bool(true) => Ok(1),
             Value::Bool(false) => Ok(0),
             Value::Null => Ok(0),
@@ -169,7 +191,7 @@ impl Value {
         match self {
             Value::Int(i) => Ok(*i as f64),
             Value::Float(f) => Ok(*f),
-            Value::String(s) => s.trim().parse::<f64>().map_err(|_| format!("[Runtime Error] Tidak bisa konversi '{}' ke float", s)),
+            Value::String(s) => Ok(numeric_prefix(s).unwrap_or(0.0)),
             Value::Bool(true) => Ok(1.0),
             Value::Bool(false) => Ok(0.0),
             Value::Null => Ok(0.0),

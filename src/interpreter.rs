@@ -26,6 +26,7 @@ enum ControlFlow {
 struct ClassDef {
     _name: String,
     parent: Option<String>,
+    interfaces: Vec<String>,
     properties: Vec<PropertyDecl>,
     methods: HashMap<String, MethodDecl>,
 }
@@ -165,6 +166,7 @@ impl Interpreter {
             ClassDef {
                 _name: "Exception".to_string(),
                 parent: None,
+                interfaces: Vec::new(),
                 properties: vec![
                     PropertyDecl {
                         name: "message".to_string(),
@@ -187,6 +189,7 @@ impl Interpreter {
                 ClassDef {
                     _name: sub.to_string(),
                     parent: Some("Exception".to_string()),
+                    interfaces: Vec::new(),
                     properties: Vec::new(),
                     methods: HashMap::new(),
                 },
@@ -398,39 +401,45 @@ impl Interpreter {
                     Err(e) => return Err(e),
                 };
 
-                let mut matched = false;
-                for case in cases {
-                    if !matched
-                        && let Some(patterns) = case.patterns.as_ref()
-                    {
-                        let mut hit = false;
-                        for pat in patterns {
-                            let pat_val = match self.eval_expr(pat) {
-                                Ok(v) => v,
-                                Err(e) if e == "__RADR_THROW__" => {
-                                    let exc =
-                                        self.pending_exception.take().unwrap_or(Value::Null);
-                                    return Ok(ControlFlow::Throw(exc));
-                                }
-                                Err(e) => return Err(e),
-                            };
-                            if self.is_loose_equal(&subject_val, &pat_val) {
-                                hit = true;
-                                break;
+                // PHP: `default` hanya dijalankan bila tidak ada `case` yang cocok,
+                // dan posisinya tidak memengaruhi urutan pencocokan.
+                let mut start: Option<usize> = None;
+                let mut default_idx: Option<usize> = None;
+                for (i, case) in cases.iter().enumerate() {
+                    if case.patterns.is_none() {
+                        default_idx.get_or_insert(i);
+                        continue;
+                    }
+                    for pat in case.patterns.as_ref().unwrap() {
+                        let pat_val = match self.eval_expr(pat) {
+                            Ok(v) => v,
+                            Err(e) if e == "__RADR_THROW__" => {
+                                let exc = self.pending_exception.take().unwrap_or(Value::Null);
+                                return Ok(ControlFlow::Throw(exc));
                             }
-                        }
-                        if !hit {
-                            continue;
+                            Err(e) => return Err(e),
+                        };
+                        if self.is_loose_equal(&subject_val, &pat_val) {
+                            start = Some(i);
+                            break;
                         }
                     }
-                    matched = true;
+                    if start.is_some() {
+                        break;
+                    }
+                }
 
-                    match self.execute_block(&case.body)? {
+                let Some(mut idx) = start.or(default_idx) else {
+                    return Ok(ControlFlow::None);
+                };
+                while idx < cases.len() {
+                    match self.execute_block(&cases[idx].body)? {
                         ControlFlow::None => {} // fallthrough ke case berikutnya
                         ControlFlow::Break(1) => return Ok(ControlFlow::None),
                         ControlFlow::Break(n) => return Ok(ControlFlow::Break(n - 1)),
                         other => return Ok(other),
                     }
+                    idx += 1;
                 }
                 Ok(ControlFlow::None)
             }
@@ -594,6 +603,7 @@ impl Interpreter {
                     ClassDef {
                         _name: name.clone(),
                         parent: parent.clone(),
+                        interfaces: interfaces.clone(),
                         properties: merged_props,
                         methods: method_map,
                     },
@@ -989,7 +999,12 @@ impl Interpreter {
             }
             // Phase 1 expressions
             Expr::NullCoalesce { left, right } => {
-                let l = self.eval_expr(left)?;
+                // PHP: `??` tidak memicu error untuk variabel/kunci yang tidak ada.
+                let l = match self.eval_expr(left) {
+                    Ok(v) => v,
+                    Err(e) if e == "__RADR_THROW__" => return Err(e),
+                    Err(_) => Value::Null,
+                };
                 if !matches!(l, Value::Null) {
                     Ok(l)
                 } else {
@@ -1015,24 +1030,8 @@ impl Interpreter {
             Expr::Instanceof { object, class_name } => {
                 let obj_val = self.eval_expr(object)?;
                 let target_class = self.resolve_class_keyword(class_name)?;
-                let result = match obj_val {
-                    Value::Object(obj_rc) => {
-                        let obj = obj_rc.borrow();
-                        let mut current: Option<String> = Some(obj.class_name.clone());
-                        let mut found = false;
-                        while let Some(cls) = current {
-                            if cls == target_class {
-                                found = true;
-                                break;
-                            }
-                            if let Some(parent) = self.classes.get(&cls).and_then(|c| c.parent.clone()) {
-                                current = Some(parent);
-                            } else {
-                                current = None;
-                            }
-                        }
-                        found
-                    }
+                let result = match &obj_val {
+                    Value::Object(obj_rc) => self.class_satisfies(&obj_rc.borrow().class_name, &target_class),
                     _ => false,
                 };
                 Ok(Value::Bool(result))
@@ -1055,7 +1054,21 @@ impl Interpreter {
                     },
                     "object" => match val {
                         Value::Object(obj) => Ok(Value::Object(obj)),
-                        _ => Err("[Runtime Error] Cast ke object hanya dari object".to_string()),
+                        // PHP `(object)$arr` → objek dengan properti dari key array.
+                        Value::Array(arr) => {
+                            let mut props = HashMap::new();
+                            for (k, v) in arr.entries {
+                                props.insert(k.to_string(), v);
+                            }
+                            Ok(Value::Object(Rc::new(RefCell::new(RadrObject {
+                                class_name: "stdClass".to_string(),
+                                properties: props,
+                            }))))
+                        }
+                        other => Ok(Value::Object(Rc::new(RefCell::new(RadrObject {
+                            class_name: "stdClass".to_string(),
+                            properties: HashMap::from([("scalar".to_string(), other)]),
+                        })))),
                     },
                     _ => Err(format!("[Runtime Error] Tipe cast tidak dikenal: {}", target_type)),
                 }
@@ -2429,6 +2442,25 @@ impl Interpreter {
             "[Runtime Error] Static property '{}::${}' tidak ditemukan",
             start_class, member
         ))
+    }
+
+    /// True jika `class_name` adalah `target` atau turunannya, atau
+    /// mengimplementasikan interface `target` (langsung maupun via parent).
+    fn class_satisfies(&self, class_name: &str, target: &str) -> bool {
+        let mut current = Some(class_name);
+        while let Some(cls) = current {
+            if cls == target {
+                return true;
+            }
+            let Some(def) = self.classes.get(cls) else {
+                return false;
+            };
+            if def.interfaces.iter().any(|i| i == target) {
+                return true;
+            }
+            current = def.parent.as_deref();
+        }
+        false
     }
 
     fn validate_interfaces(&self, class_name: &str, interfaces: &[String]) -> Result<(), String> {

@@ -1,0 +1,53 @@
+<?rshp
+// default di tengah: hanya jalan bila tidak ada case yang cocok
+$out = "";
+
+switch (1) {
+    case 2:
+        $out .= "two";
+        break;
+    default:
+        $out .= "D";
+        break;
+    case 1:
+        $out .= "one";
+        break;
+}
+echo "A: $out\n"; // "one" (default di posisi kedua TIDAK dieksekusi)
+
+// tidak ada yang cocok -> default
+$out = "";
+switch (9) {
+    case 1:
+        $out .= "one";
+        break;
+    default:
+        $out .= "D";
+        break;
+    case 2:
+        $out .= "two";
+        break;
+}
+echo "B: $out\n"; // "D"
+
+// fallthrough dari case yang cocok
+$out = "";
+switch (1) {
+    case 1:
+        $out .= "one";
+    case 2:
+        $out .= "-two";
+        break;
+}
+echo "C: $out\n"; // "one-two"
+
+// default di akhir, tanpa match
+$out = "";
+switch (7) {
+    case 1:
+        $out .= "one";
+        break;
+    default:
+        $out .= "D";
+}
+echo "D: $out\n"; // "D"

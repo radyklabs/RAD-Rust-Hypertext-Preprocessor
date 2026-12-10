@@ -7,8 +7,6 @@ pub enum TokenKind {
     Variable(String),   // $nama (disimpan tanpa tanda $)
     Identifier(String), // nama fungsi, konstanta, dll.
     StringLit(String),           // "teks" atau 'teks'
-    StringPart(String),         // potongan string double-quote di dalam interpolasi
-    InterpolatedExpr(String),   // ${expr} dalam string double-quote
     InterpolatedString(String), // "..." dengan interpolasi $var / ${expr}
     IntLit(i64),        // 42
     FloatLit(f64),      // 3.14
@@ -507,7 +505,7 @@ impl Lexer {
     /// interpolasi `$var` — string menjadi `InterpolatedString`.
     fn read_string(&mut self, quote: char) -> Result<TokenKind, String> {
         let start_line = self.line;
-        let mut value = String::new();
+        let value = String::new();
         let mut parts: Vec<String> = Vec::new();
         let mut current_literal = String::new();
 
@@ -557,7 +555,7 @@ impl Lexer {
             // identifier (variabel) atau `{` (ekspresi).
             if quote == '"' && c == '$' {
                 let next = self.peek();
-                if next.is_some_and(|n| Self::is_ident_start(n)) {
+                if next.is_some_and(Self::is_ident_start) {
                     // Simpan literal saat ini
                     if !current_literal.is_empty() {
                         parts.push(current_literal);
