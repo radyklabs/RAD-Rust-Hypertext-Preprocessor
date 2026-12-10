@@ -1,0 +1,127 @@
+<?rshp
+// Phase 1 verification: every construct listed in docs/ROADMAP.md Phase 1.
+
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+// --- Operators ---
+check("@ suppression", @$undefinedVar["x"], null);
+check("?? coalesce", $missing ?? "dflt", "dflt");
+$n = null; $n ??= 5;
+check("??= assign", $n, 5);
+check("ternary", 1 ? "yes" : "no", "yes");
+check("elvis", 0 ?: "guest", "guest");
+check("spaceship", [1 <=> 2, 2 <=> 2, 3 <=> 2], [-1, 0, 1]);
+check("power", 2 ** 10, 1024);
+$a = 1; $a += 2; $a -= 1; $a *= 4; $a /= 2; $a %= 5; $a .= "z";
+check("compound", $a, "4z");
+$i = 5; check("post inc", $i++, 5); check("pre inc", ++$i, 7);
+$j = 5; check("post dec", $j--, 5); check("pre dec", --$j, 3);
+
+interface Marker {}
+class Base implements Marker {}
+class Child extends Base {}
+check("instanceof class", new Child() instanceof Base, true);
+check("instanceof iface", new Child() instanceof Marker, true);
+
+check("cast int", (int)"42", 42);
+check("cast float", (float)"3.5", 3.5);
+check("cast string", (string)42, "42");
+check("cast bool", (bool)"x", true);
+check("cast array", count((array)5), 1);
+check("cast object", is_object((object)["a" => 1]), true);
+
+// --- Statements & control flow ---
+$sum = 0;
+for ($k = 0; $k < 5; $k++) { $sum += $k; }
+check("for", $sum, 10);
+
+$d = 0;
+do { $d++; } while ($d < 3);
+check("do-while", $d, 3);
+
+$s = "";
+switch (2) {
+    case 1: $s .= "one"; break;
+    case 2: $s .= "two";
+    case 3: $s .= "-three"; break;
+    default: $s .= "d"; break;
+}
+check("switch fallthrough", $s, "two-three");
+
+$s = "";
+switch (99) {
+    case 1: $s .= "one"; break;
+    default: $s .= "d"; break;
+    case 2: $s .= "two"; break;
+}
+check("switch default mid", $s, "d");
+
+$out = "";
+for ($x = 0; $x < 3; $x++) {
+    for ($y = 0; $y < 3; $y++) {
+        if ($y == 1) { continue; }
+        if ($x == 2) { break 2; }
+        $out .= "$x$y";
+    }
+}
+check("break 2 / continue", $out, "00021012");
+
+$arr = ["a" => 1, "b" => 2];
+unset($arr["a"]);
+check("unset key", array_keys($arr), ["b"]);
+$tmp = 1;
+unset($tmp);
+check("unset var", isset($tmp), false);
+
+const GREETING = "hi";
+check("const", GREETING, "hi");
+define("OTHER", "yo");
+check("define", OTHER, "yo");
+
+class HasConst {
+    const VERSION = "1.0";
+}
+check("class const", HasConst::VERSION, "1.0");
+
+$g = 10;
+function readsGlobal() {
+    global $g;
+    return $g + 5;
+}
+check("global", readsGlobal(), 15);
+
+function withDefault($name = "Guest") { return "Hello $name"; }
+check("default param", withDefault(), "Hello Guest");
+
+function variadic(...$nums) {
+    $t = 0;
+    foreach ($nums as $v) { $t += $v; }
+    return $t;
+}
+check("variadic", variadic(1, 2, 3), 6);
+$toSpread = [4, 5, 6];
+check("spread", variadic(...$toSpread), 15);
+
+[$p, $q] = [1, 2];
+check("list destructure", [$p, $q], [1, 2]);
+["id" => $id] = ["id" => 7];
+check("key destructure", $id, 7);
+
+$tax = 2;
+$fn = function($x) use ($tax) { return $x * $tax; };
+check("closure capture", $fn(5), 10);
+
+function greet($z) { return "Halo $z"; }
+$fname = "greet";
+check("variable fn", $fname("Z"), "Halo Z");
+
+echo $fail === 0 ? "\nALL PASS\n" : "\n$fail FAILURES\n";

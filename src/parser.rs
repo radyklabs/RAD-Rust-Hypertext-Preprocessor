@@ -736,13 +736,12 @@ impl Parser {
                         i += 1;
                     }
                     let expr_str = raw[start..i].to_string();
-                    if expr_str.starts_with("EXPR:") {
-                        let expr_content = expr_str[5..].to_string();
-                        if !expr_content.is_empty() {
-                            // Parse ekspresi interpolasi
-                            let expr = self.parse_expression_from_string(&expr_content)?;
-                            parts.push(expr);
-                        }
+                    if let Some(expr_content) = expr_str.strip_prefix("EXPR:")
+                        && !expr_content.is_empty()
+                    {
+                        // Parse ekspresi interpolasi
+                        let expr = self.parse_expression_from_string(expr_content)?;
+                        parts.push(expr);
                     }
                     i += 1; // skip `}`
                 } else {
@@ -759,10 +758,10 @@ impl Parser {
             parts.push(Expr::Literal(Literal::String(current_literal)));
         }
 
-        if parts.len() == 1 {
-            if let Expr::Literal(Literal::String(s)) = &parts[0] {
-                return Ok(Expr::Literal(Literal::String(s.clone())));
-            }
+        if parts.len() == 1
+            && let Expr::Literal(Literal::String(s)) = &parts[0]
+        {
+            return Ok(Expr::Literal(Literal::String(s.clone())));
         }
 
         Ok(Expr::InterpolatedString(parts))
