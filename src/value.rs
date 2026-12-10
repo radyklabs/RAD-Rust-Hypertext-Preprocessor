@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use crate::ast::{Expr, Stmt};
+use crate::ast::{Expr, Param, Stmt};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +83,16 @@ pub enum Value {
     Array(RadrArray),
     DbConn(i64),
     UserFunction {
-        params: Vec<String>,
+        params: Vec<Param>,
+        body: Vec<Stmt>,
+    },
+    Closure {
+        params: Vec<Param>,
+        captured: Vec<(String, Value)>,
         body: Vec<Stmt>,
     },
     ArrowFn {
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Box<Expr>,
     },
     Object(Rc<RefCell<RadrObject>>),
@@ -105,7 +110,9 @@ impl Value {
             Value::Bool(false) => "".to_string(),
             Value::Null => "".to_string(),
             Value::Array(_) => "Array".to_string(),
-            Value::UserFunction { .. } | Value::ArrowFn { .. } => "Closure".to_string(),
+            Value::UserFunction { .. } | Value::ArrowFn { .. } | Value::Closure { .. } => {
+                "Closure".to_string()
+            }
             Value::DbConn(id) => format!("Resource(SQLite#{})", id),
             Value::Object(obj) => format!("Object({})", obj.borrow().class_name),
             Value::EnumCase(ec) => format!("{}::{}", ec.enum_name, ec.case_name),
@@ -121,7 +128,7 @@ impl Value {
             Value::String(s) => !s.is_empty() && s != "0",
             Value::Null => false,
             Value::Array(arr) => !arr.entries.is_empty(),
-            Value::UserFunction { .. } | Value::ArrowFn { .. } => true,
+            Value::UserFunction { .. } | Value::ArrowFn { .. } | Value::Closure { .. } => true,
             Value::DbConn(_) => true,
             Value::Object(_) => true,
             Value::EnumCase(_) => true,

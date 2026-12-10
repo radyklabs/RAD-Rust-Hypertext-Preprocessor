@@ -21,9 +21,31 @@ pub enum Stmt {
     },
     Function {
         name: String,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Vec<Stmt>,
     },
+    For {
+        init: Vec<Expr>,
+        condition: Option<Expr>,
+        update: Vec<Expr>,
+        body: Vec<Stmt>,
+    },
+    DoWhile {
+        body: Vec<Stmt>,
+        condition: Expr,
+    },
+    Switch {
+        subject: Expr,
+        cases: Vec<SwitchCase>,
+    },
+    Break(Option<u32>),
+    Continue(Option<u32>),
+    Unset(Vec<Expr>),
+    Const {
+        name: String,
+        value: Expr,
+    },
+    Global(Vec<String>),
     Return(Option<Expr>),
     ClassDecl {
         name: String,
@@ -31,6 +53,7 @@ pub enum Stmt {
         interfaces: Vec<String>,
         traits: Vec<String>,
         properties: Vec<PropertyDecl>,
+        constants: Vec<(String, Expr)>,
         methods: Vec<MethodDecl>,
     },
     InterfaceDecl {
@@ -58,6 +81,26 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Expr>,
+    pub variadic: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayPatternEntry {
+    pub key: Option<Expr>,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    /// `None` untuk `default:`
+    pub patterns: Option<Vec<Expr>>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PropertyDecl {
     pub name: String,
     pub is_static: bool,
@@ -68,7 +111,7 @@ pub struct PropertyDecl {
 pub struct MethodDecl {
     pub name: String,
     pub is_static: bool,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
     pub body: Vec<Stmt>,
 }
 
@@ -76,7 +119,7 @@ pub struct MethodDecl {
 pub struct MethodSignature {
     pub name: String,
     pub is_static: bool,
-    pub params: Vec<String>,
+    pub params: Vec<Param>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +226,13 @@ pub enum Expr {
     },
     /// `"..."` dengan interpolasi: `"Halo $name"` → `[Lit("Halo "), Variable("name")]`.
     InterpolatedString(Vec<Expr>),
+    /// `$fn(...)` atau `$obj->prop(...)`
+    DynamicCall {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Spread(Box<Expr>),
+    ConstantAccess(String),
     Array(Vec<ArrayEntry>),
     IndexAccess {
         target: Box<Expr>,
@@ -193,8 +243,17 @@ pub enum Expr {
         arms: Vec<MatchArm>,
     },
     ArrowFn {
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Box<Expr>,
+    },
+    Closure {
+        params: Vec<Param>,
+        uses: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    ArrayDestructure {
+        targets: Vec<ArrayPatternEntry>,
+        value: Box<Expr>,
     },
     Include {
         kind: IncludeKind,
