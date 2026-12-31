@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     RawHtml(String),
+    DeclareStrict(bool),
     Echo(Vec<Expr>),
     ExprEval(Expr),
     If {
@@ -153,6 +154,8 @@ pub struct Param {
     pub default: Option<Expr>,
     pub variadic: bool,
     pub is_by_ref: bool,
+    pub visibility: Option<Visibility>,
+    pub is_readonly: bool,
 }
 
 
@@ -308,6 +311,7 @@ pub enum Expr {
         path: Box<Expr>,
     },
     Die(Option<Box<Expr>>),
+    Clone(Box<Expr>),
     New {
         class_name: String,
         args: Vec<Expr>,

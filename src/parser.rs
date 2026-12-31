@@ -48,6 +48,7 @@ impl Parser {
             TokenKind::Global => self.parse_global(),
             TokenKind::Function => self.parse_function(),
             TokenKind::Return => self.parse_return(),
+            TokenKind::Declare => self.parse_declare(),
             TokenKind::Abstract | TokenKind::Final | TokenKind::Readonly => {
                 let mut is_abstract = false;
                 let mut is_final = false;
@@ -255,6 +256,35 @@ impl Parser {
         Ok(Stmt::Unset(targets))
     }
 
+    fn parse_declare(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'declare'
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'declare'")?;
+        let name = self.expect_identifier("Diharapkan nama directive setelah 'declare'")?;
+        if name != "strict_types" {
+            let tok = self.previous();
+            return Err(format!(
+                "[Parser Error] Baris {}: Directive declare '{}' tidak didukung (hanya strict_types)",
+                tok.line, name
+            ));
+        }
+        self.expect(&TokenKind::Assign, "Diharapkan '=' setelah nama directive")?;
+        let enabled = match self.parse_expression()? {
+            Expr::Literal(Literal::Int(1)) => true,
+            Expr::Literal(Literal::Int(0)) | Expr::Literal(Literal::Bool(false)) => false,
+            Expr::Literal(Literal::Bool(true)) => true,
+            _ => {
+                let tok = self.previous();
+                return Err(format!(
+                    "[Parser Error] Baris {}: strict_types harus 0 atau 1",
+                    tok.line
+                ));
+            }
+        };
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah 'declare'")?;
+        self.consume_semicolon()?;
+        Ok(Stmt::DeclareStrict(enabled))
+    }
+
     fn parse_const(&mut self) -> Result<Stmt, String> {
         self.advance(); // lewati 'const'
         let name = self.expect_identifier("Diharapkan nama konstanta setelah 'const'")?;
@@ -402,6 +432,32 @@ impl Parser {
                     self.parse_block()?
                 };
 
+                // Constructor property promotion: `public string $name` → prop + `$this->name = $name`
+                let mut body = body;
+                if method_name == "__construct" {
+                    let mut promoted = Vec::new();
+                    for p in &params {
+                        if let Some(vis) = &p.visibility {
+                            promoted.push(PropertyDecl {
+                                name: p.name.clone(),
+                                visibility: vis.clone(),
+                                is_static: false,
+                                is_readonly: p.is_readonly,
+                                type_hint: p.type_hint.clone(),
+                                default: None,
+                            });
+                            body.insert(0, Stmt::ExprEval(Expr::Assign {
+                                target: Box::new(Expr::MemberAccess {
+                                    object: Box::new(Expr::Variable("this".to_string())),
+                                    member: p.name.clone(),
+                                }),
+                                value: Box::new(Expr::Variable(p.name.clone())),
+                            }));
+                        }
+                    }
+                    properties.extend(promoted);
+                }
+
                 methods.push(MethodDecl {
                     name: method_name,
                     visibility,
@@ -458,6 +514,30 @@ impl Parser {
                         None
                     };
                     let body = self.parse_block()?;
+                    let mut body = body;
+                    if method_name == "__construct" {
+                        let mut promoted = Vec::new();
+                        for p in &params {
+                            if let Some(vis) = &p.visibility {
+                                promoted.push(PropertyDecl {
+                                    name: p.name.clone(),
+                                    visibility: vis.clone(),
+                                    is_static: false,
+                                    is_readonly: p.is_readonly,
+                                    type_hint: p.type_hint.clone(),
+                                    default: None,
+                                });
+                                body.insert(0, Stmt::ExprEval(Expr::Assign {
+                                    target: Box::new(Expr::MemberAccess {
+                                        object: Box::new(Expr::Variable("this".to_string())),
+                                        member: p.name.clone(),
+                                    }),
+                                    value: Box::new(Expr::Variable(p.name.clone())),
+                                }));
+                            }
+                        }
+                        properties.extend(promoted);
+                    }
                     methods.push(MethodDecl {
                         name: method_name,
                         visibility: prop_visibility,
@@ -847,6 +927,16 @@ impl Parser {
         if !self.check(&TokenKind::RParen) {
             loop {
                 let variadic = self.match_kind(&TokenKind::Ellipsis);
+                // Constructor property promotion: `public`/`private`/`protected` [+ `readonly`]
+                let mut promotion_visibility = None;
+                let mut promotion_readonly = false;
+                loop {
+                    if self.match_kind(&TokenKind::Public) { promotion_visibility = Some(Visibility::Public); continue; }
+                    if self.match_kind(&TokenKind::Private) { promotion_visibility = Some(Visibility::Private); continue; }
+                    if self.match_kind(&TokenKind::Protected) { promotion_visibility = Some(Visibility::Protected); continue; }
+                    if self.match_kind(&TokenKind::Readonly) { promotion_readonly = true; continue; }
+                    break;
+                }
                 let type_hint = self.parse_type_hint()?;
                 let name = self.expect_variable("Diharapkan parameter variabel ($param)")?;
                 let default = if variadic {
@@ -862,6 +952,8 @@ impl Parser {
                     default,
                     variadic,
                     is_by_ref: false,
+                    visibility: promotion_visibility,
+                    is_readonly: promotion_readonly,
                 });
                 if !self.match_kind(&TokenKind::Comma) {
                     break;
@@ -1390,6 +1482,10 @@ impl Parser {
             let right = self.parse_unary()?;
             return Ok(Expr::ErrorSuppress(Box::new(right)));
         }
+        if self.match_kind(&TokenKind::Clone) {
+            let target = self.parse_unary()?;
+            return Ok(Expr::Clone(Box::new(target)));
+        }
         if self.match_kind(&TokenKind::Increment) {
             let target = self.parse_unary()?;
             return Ok(Expr::PreIncrement(Box::new(target)));
@@ -1401,7 +1497,6 @@ impl Parser {
         if self.match_kind(&TokenKind::LParen) {
             // Check if this is a cast: (type)expr
             let cast_type = match self.peek().kind {
-                TokenKind::Identifier(ref s) => Some(s.clone()),
                 TokenKind::IntType => Some("int".to_string()),
                 TokenKind::FloatType => Some("float".to_string()),
                 TokenKind::StringType => Some("string".to_string()),
@@ -1647,6 +1742,37 @@ impl Parser {
                     Ok(Expr::Call { callee: name, args })
                 } else {
                     Ok(Expr::ConstantAccess(name))
+                }
+            }
+            TokenKind::Static => {
+                self.advance();
+                if self.match_kind(&TokenKind::DoubleColon) {
+                    if matches!(self.peek().kind, TokenKind::Variable(_)) {
+                        let prop_name =
+                            self.expect_variable("Diharapkan nama properti statis setelah '::'")?;
+                        Ok(Expr::StaticAccess {
+                            class_name: "static".to_string(),
+                            member: prop_name,
+                        })
+                    } else {
+                        let member_name =
+                            self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
+                        if self.match_kind(&TokenKind::LParen) {
+                            let args = self.parse_call_args()?;
+                            Ok(Expr::StaticCall {
+                                class_name: "static".to_string(),
+                                method: member_name,
+                                args,
+                            })
+                        } else {
+                            Ok(Expr::StaticAccess {
+                                class_name: "static".to_string(),
+                                member: member_name,
+                            })
+                        }
+                    }
+                } else {
+                    Ok(Expr::ConstantAccess("static".to_string()))
                 }
             }
             TokenKind::Function => self.parse_closure(),

@@ -1,0 +1,127 @@
+<?rshp
+// Phase 3 deferred: readonly class, strict_types, ctor promotion, magic methods, LSB.
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label (got: " . var_export_r($got) . " want: " . var_export_r($want) . ")\n";
+        $fail = $fail + 1;
+    }
+}
+function var_export_r($v) {
+    if ($v === null) { return "null"; }
+    if ($v === true) { return "true"; }
+    if ($v === false) { return "false"; }
+    if (is_int($v) || is_float($v)) { return (string)$v; }
+    if (is_string($v)) { return '"' . $v . '"'; }
+    if (is_array($v)) { return "array"; }
+    if (is_object($v)) { return "object"; }
+    return "other";
+}
+
+// --- Constructor property promotion ---
+class Promo {
+    public function __construct(public string $name, private int $age, protected readonly string $tag = "t") {
+    }
+    public function getName() { return $this->name; }
+    public function getAge() { return $this->age; }
+    public function getTag() { return $this->tag; }
+}
+$p = new Promo("budi", 30);
+check("promo name", $p->getName(), "budi");
+check("promo age", $p->getAge(), 30);
+check("promo readonly tag", $p->getTag(), "t");
+
+// --- readonly class ---
+readonly class Ro {
+    public string $x = "init";
+}
+$ro = new Ro();
+check("readonly class prop", $ro->x, "init");
+
+// --- strict_types ---
+declare(strict_types=1);
+function strictf(float $f): float { return $f; }
+check("strict float accepts float", strictf(1.5), 1.5);
+
+// --- LSB static:: ---
+class BaseLsb {
+    public static function who() { return "base"; }
+    public static function call() { return static::who(); }
+}
+class ChildLsb extends BaseLsb {
+    public static function who() { return "child"; }
+}
+check("lsb static resolves child", ChildLsb::call(), "child");
+
+// --- get_called_class ---
+class Gcc { public static function name() { return get_called_class(); } }
+class GccChild extends Gcc {}
+check("get_called_class", GccChild::name(), "GccChild");
+
+// --- __toString ---
+class Str {
+    public function __toString() { return "STR:" . $this->v; }
+    public $v = "x";
+}
+check("__toString echo", (string)(new Str()), "STR:x");
+
+// --- __get / __set ---
+class Geo {
+    private $hidden = "h";
+    public $store = [];
+    public function __get($name) { return "got:" . $name; }
+    public function __set($name, $value) { $this->store[$name] = $value; }
+}
+$geo = new Geo();
+check("__get missing", $geo->nope, "got:nope");
+$geo->setme = 5;
+check("__set stored", $geo->store["setme"], 5);
+
+// --- __call / __callStatic ---
+class Callee {
+    public function __call($name, $args) { return "call:" . $name . ":" . count($args); }
+    public static function __callStatic($name, $args) { return "static:" . $name; }
+}
+$cal = new Callee();
+check("__call", $cal->missing(1, 2), "call:missing:2");
+check("__callStatic", Callee::missingStatic(), "static:missingStatic");
+
+// --- __invoke ---
+class Inv {
+    public function __invoke($x) { return $x * 2; }
+}
+$inv = new Inv();
+check("__invoke", $inv(21), 42);
+
+// --- clone + __clone ---
+class Cl {
+    public $v = 1;
+    public function __clone() { $this->v = $this->v + 100; }
+}
+$c = new Cl();
+$c2 = clone $c;
+check("clone original unchanged", $c->v, 1);
+check("__clone modified copy", $c2->v, 101);
+
+// --- __isset / __unset ---
+class IsUn {
+    public $known = "k";
+    public $got = [];
+    public function __isset($name) { return $name === "magic"; }
+    public function __unset($name) { $this->got[] = $name; }
+}
+$iu = new IsUn();
+check("__isset magic true", isset($iu->magic), true);
+check("__isset unknown false", isset($iu->nothere), false);
+check("__isset known", isset($iu->known), true);
+unset($iu->ghost);
+check("__unset called", $iu->got[0], "ghost");
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

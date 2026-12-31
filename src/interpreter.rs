@@ -68,6 +68,10 @@ pub struct Interpreter {
     /// Nama variabel yang di-`global`-kan pada frame fungsi saat ini.
     global_bindings: Vec<HashSet<String>>,
     class_stack: Vec<String>,
+    /// Stack kelas yang sedang dipanggil (untuk Late Static Binding `static::`).
+    called_class_stack: Vec<String>,
+    /// Mode ketat tipe dari `declare(strict_types=1)`.
+    strict_types: bool,
     db_connections: HashMap<i64, Connection>,
     next_db_id: i64,
     current_file: Option<PathBuf>,
@@ -91,6 +95,8 @@ fn plain_params(names: &[&str]) -> Vec<Param> {
             default: None,
             variadic: false,
             is_by_ref: false,
+            visibility: None,
+            is_readonly: false,
         })
         .collect()
 }
@@ -434,6 +440,8 @@ impl Interpreter {
             global_constants: HashMap::new(),
             global_bindings: Vec::new(),
             class_stack: Vec::new(),
+            called_class_stack: Vec::new(),
+            strict_types: false,
             db_connections: HashMap::new(),
             next_db_id: 1,
             current_file: None,
@@ -613,10 +621,17 @@ impl Interpreter {
                 self.output.push_str(html);
                 Ok(ControlFlow::None)
             }
+            Stmt::DeclareStrict(enabled) => {
+                self.strict_types = *enabled;
+                Ok(ControlFlow::None)
+            }
             Stmt::Echo(exprs) => {
                 for expr in exprs {
                     match self.eval_expr(expr) {
-                        Ok(val) => self.output.push_str(&val.to_radr_string()),
+                        Ok(val) => {
+                            let s = self.value_to_string(&val)?;
+                            self.output.push_str(&s);
+                        }
                         Err(e) if e == "__RADR_THROW__" => {
                             let exc = self.pending_exception.take().unwrap_or(Value::Null);
                             return Ok(ControlFlow::Throw(exc));
@@ -1370,10 +1385,50 @@ impl Interpreter {
 
                 Ok(obj_val)
             }
+            Expr::Clone(inner) => {
+                let val = self.eval_expr(inner)?;
+                match val {
+                    Value::Object(obj_rc) => {
+                        let (class_name, props) = {
+                            let borrowed = obj_rc.borrow();
+                            (borrowed.class_name.clone(), borrowed.properties.clone())
+                        };
+                        let new_val = Value::Object(Rc::new(RefCell::new(RadrObject {
+                            class_name: class_name.clone(),
+                            properties: props,
+                        })));
+                        if self.find_method_in_hierarchy(&class_name, "__clone").is_some() {
+                            self.call_instance_method(new_val.clone(), "__clone", Vec::new())?;
+                        }
+                        Ok(new_val)
+                    }
+                    _ => Err("[Runtime Error] 'clone' hanya bisa dipakai pada object".to_string()),
+                }
+            }
             Expr::MemberAccess { object, member } => {
                 let obj_val = self.eval_expr(object)?;
                 match obj_val {
                     Value::Object(obj_rc) => {
+                        // __get magic: properti tak terdefinisi
+                        let (declared, has_get) = {
+                            let b = obj_rc.borrow();
+                            let declared = self
+                                .classes
+                                .get(&b.class_name)
+                                .map(|d| d.properties.iter().any(|p| p.name == *member))
+                                .unwrap_or(false);
+                            let has_get = self
+                                .find_method_in_hierarchy(&b.class_name, "__get")
+                                .is_some();
+                            (declared, has_get)
+                        };
+                        if !declared && has_get {
+                            return self.call_instance_method(
+                                Value::Object(obj_rc),
+                                "__get",
+                                vec![Value::String(member.clone())],
+                            );
+                        }
                         let borrowed = obj_rc.borrow();
                         let prop = borrowed
                             .properties
@@ -1466,6 +1521,34 @@ impl Interpreter {
                     return Err("[Runtime Error] isset() membutuhkan minimal 1 argumen".to_string());
                 }
                 for arg in args {
+                    // __isset magic: properti object tak terdefinisi
+                    if let Expr::MemberAccess { object, member } = arg
+                        && let Ok(Value::Object(obj_rc)) = self.eval_expr(object)
+                    {
+                        let (declared, has_isset) = {
+                            let b = obj_rc.borrow();
+                            let declared = self
+                                .classes
+                                .get(&b.class_name)
+                                .map(|d| d.properties.iter().any(|p| p.name == *member))
+                                .unwrap_or(false);
+                            let has_isset = self
+                                .find_method_in_hierarchy(&b.class_name, "__isset")
+                                .is_some();
+                            (declared, has_isset)
+                        };
+                        if !declared && has_isset {
+                            let res = self.call_instance_method(
+                                Value::Object(obj_rc),
+                                "__isset",
+                                vec![Value::String(member.clone())],
+                            )?;
+                            if !res.is_truthy() {
+                                return Ok(Value::Bool(false));
+                            }
+                            continue;
+                        }
+                    }
                     match self.eval_safe_lookup(arg) {
                         Some(Value::Null) | None => return Ok(Value::Bool(false)),
                         Some(_) => {}
@@ -1530,7 +1613,7 @@ impl Interpreter {
                 match t.as_str() {
                     "int" => Ok(Value::Int(val.to_int()?)),
                     "float" => Ok(Value::Float(val.to_float()?)),
-                    "string" => Ok(Value::String(val.to_radr_string())),
+                    "string" => Ok(Value::String(self.value_to_string(&val)?)),
                     "bool" => Ok(Value::Bool(val.is_truthy())),
                     "array" => match val {
                         Value::Array(arr) => Ok(Value::Array(arr)),
@@ -1739,11 +1822,11 @@ impl Interpreter {
         let r = self.eval_expr(right)?;
 
         match op {
-            BinaryOp::Concat => Ok(Value::String(format!(
-                "{}{}",
-                l.to_radr_string(),
-                r.to_radr_string()
-            ))),
+            BinaryOp::Concat => {
+                let ls = self.value_to_string(&l)?;
+                let rs = self.value_to_string(&r)?;
+                Ok(Value::String(format!("{}{}", ls, rs)))
+            }
             BinaryOp::Add => self.numeric_op(&l, &r, |a, b| a + b, |a, b| a + b),
             BinaryOp::Sub => self.numeric_op(&l, &r, |a, b| a - b, |a, b| a - b),
             BinaryOp::Mul => self.numeric_op(&l, &r, |a, b| a * b, |a, b| a * b),
@@ -1901,6 +1984,18 @@ impl Interpreter {
                     }
                     _ => Err("[Runtime Error] Target callable array tidak valid".to_string()),
                 }
+            }
+            Value::Object(obj_rc) => {
+                // __invoke magic: objek dipanggil sebagai fungsi
+                let class_name = obj_rc.borrow().class_name.clone();
+                if self.find_method_in_hierarchy(&class_name, "__invoke").is_some() {
+                    return self.call_instance_method(
+                        Value::Object(obj_rc),
+                        "__invoke",
+                        args,
+                    );
+                }
+                Err("[Runtime Error] Objek tidak memiliki method __invoke".to_string())
             }
             _ => Err("[Runtime Error] Argumen bukan callable yang valid".to_string()),
         }
@@ -3690,6 +3785,17 @@ impl Interpreter {
                 Some(Value::Object(obj)) => Ok(Some(Value::String(obj.borrow().class_name.clone()))),
                 _ => Err("[Runtime Error] get_class() mengharapkan argumen bertipe object".to_string()),
             },
+            "get_called_class" => {
+                let called = self
+                    .called_class_stack
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| {
+                        "[Runtime Error] get_called_class() dipanggil di luar konteks class"
+                            .to_string()
+                    })?;
+                Ok(Some(Value::String(called)))
+            }
 
             // --- Reflection / Existence Checks ---
             "function_exists" => {
@@ -3802,6 +3908,14 @@ impl Interpreter {
 
     fn resolve_class_keyword(&self, name: &str) -> Result<String, String> {
         match name {
+            "static" => self
+                .called_class_stack
+                .last()
+                .cloned()
+                .ok_or_else(|| {
+                    "[Runtime Error] 'static' digunakan di luar konteks pemanggilan method"
+                        .to_string()
+                }),
             "self" => self
                 .class_stack
                 .last()
@@ -3937,14 +4051,28 @@ impl Interpreter {
             _ => return Err("[Runtime Error] Memanggil method pada nilai bukan object".to_string()),
         };
 
-        let (owner_class, method) = self
-            .find_method_in_hierarchy(&class_name, method_name)
-            .ok_or_else(|| {
-                format!(
+        let found = self.find_method_in_hierarchy(&class_name, method_name);
+        let (owner_class, method) = match found {
+            Some(x) => x,
+            None => {
+                // __call magic: method tak ditemukan → teruskan ke __call($name, $args)
+                if self.find_method_in_hierarchy(&class_name, "__call").is_some() {
+                    let mut arr = RadrArray::new();
+                    for a in &args {
+                        arr.push(a.clone());
+                    }
+                    let call_args = vec![
+                        Value::String(method_name.to_string()),
+                        Value::Array(arr),
+                    ];
+                    return self.call_instance_method(obj_val, "__call", call_args);
+                }
+                return Err(format!(
                     "[Runtime Error] Method '{}::{}()' tidak ditemukan",
                     class_name, method_name
-                )
-            })?;
+                ));
+            }
+        };
 
         if method.is_abstract {
             return Err(format!(
@@ -3960,7 +4088,9 @@ impl Interpreter {
 
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
+        self.called_class_stack.push(class_name.clone());
         let exec_res = self.execute_block(&method.body);
+        self.called_class_stack.pop();
         self.class_stack.pop();
         self.scopes.pop();
 
@@ -3989,14 +4119,28 @@ impl Interpreter {
         method_name: &str,
         args: Vec<Value>,
     ) -> Result<Value, String> {
-        let (owner_class, method) = self
-            .find_method_in_hierarchy(class_name, method_name)
-            .ok_or_else(|| {
-                format!(
+        let found = self.find_method_in_hierarchy(class_name, method_name);
+        let (owner_class, method) = match found {
+            Some(x) => x,
+            None => {
+                // __callStatic magic
+                if self.find_method_in_hierarchy(class_name, "__callStatic").is_some() {
+                    let mut arr = RadrArray::new();
+                    for a in &args {
+                        arr.push(a.clone());
+                    }
+                    let call_args = vec![
+                        Value::String(method_name.to_string()),
+                        Value::Array(arr),
+                    ];
+                    return self.call_static_method(class_name, "__callStatic", call_args);
+                }
+                return Err(format!(
                     "[Runtime Error] Static method '{}::{}()' tidak ditemukan",
                     class_name, method_name
-                )
-            })?;
+                ));
+            }
+        };
 
         if method.is_abstract {
             return Err(format!(
@@ -4014,7 +4158,9 @@ impl Interpreter {
 
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
+        self.called_class_stack.push(class_name.to_string());
         let exec_res = self.execute_block(&method.body);
+        self.called_class_stack.pop();
         self.class_stack.pop();
         self.scopes.pop();
 
@@ -4444,6 +4590,27 @@ impl Interpreter {
                 let obj_val = self.eval_expr(object)?;
                 match obj_val {
                     Value::Object(obj_rc) => {
+                        // __unset magic: properti tak terdefinisi
+                        let (declared, has_unset) = {
+                            let b = obj_rc.borrow();
+                            let declared = self
+                                .classes
+                                .get(&b.class_name)
+                                .map(|d| d.properties.iter().any(|p| p.name == *member))
+                                .unwrap_or(false);
+                            let has_unset = self
+                                .find_method_in_hierarchy(&b.class_name, "__unset")
+                                .is_some();
+                            (declared, has_unset)
+                        };
+                        if !declared && has_unset {
+                            self.call_instance_method(
+                                Value::Object(obj_rc),
+                                "__unset",
+                                vec![Value::String(member.clone())],
+                            )?;
+                            return Ok(());
+                        }
                         obj_rc.borrow_mut().properties.remove(member);
                         Ok(())
                     }
@@ -4518,6 +4685,27 @@ impl Interpreter {
                 let obj_val = self.eval_expr(object)?;
                 match obj_val {
                     Value::Object(obj_rc) => {
+                        // __set magic: properti tak terdefinisi
+                        let (declared, has_set) = {
+                            let b = obj_rc.borrow();
+                            let declared = self
+                                .classes
+                                .get(&b.class_name)
+                                .map(|d| d.properties.iter().any(|p| p.name == *member))
+                                .unwrap_or(false);
+                            let has_set = self
+                                .find_method_in_hierarchy(&b.class_name, "__set")
+                                .is_some();
+                            (declared, has_set)
+                        };
+                        if !declared && has_set {
+                            self.call_instance_method(
+                                Value::Object(obj_rc),
+                                "__set",
+                                vec![Value::String(member.clone()), value],
+                            )?;
+                            return Ok(());
+                        }
                         let borrowed = obj_rc.borrow();
                         let def = self
                             .classes
@@ -4529,11 +4717,21 @@ impl Interpreter {
                                 )
                             })?;
                         if let Some(pdecl) = def.properties.iter().find(|p| p.name == *member) {
-                            if pdecl.is_readonly {
-                                return Err(format!(
-                                    "[Runtime Error] Tidak dapat menginisialisasi properti readonly '{}::${}'",
-                                    borrowed.class_name, member
-                                ));
+                            if pdecl.is_readonly || def.is_readonly {
+                                // ponytail: izinkan inisialisasi pertama bila nilai masih null
+                                // (promoted/readonly class); upgrade ke bitmap per-objek untuk
+                                // semantik PHP persis (null-default tak boleh ditulis ulang).
+                                let current = borrowed
+                                    .properties
+                                    .get(member)
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                if !matches!(current, Value::Null) {
+                                    return Err(format!(
+                                        "[Runtime Error] Tidak dapat menginisialisasi properti readonly '{}::${}'",
+                                        borrowed.class_name, member
+                                    ));
+                                }
                             }
                             self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
                         }
@@ -4561,20 +4759,47 @@ impl Interpreter {
                 }
                 indices.reverse();
 
-                let root_name = match current {
-                    Expr::Variable(name) => name.clone(),
-                    _ => return Err("[Runtime Error] Target assignment array tidak valid".to_string()),
-                };
+                let root = current;
+                match root {
+                    Expr::Variable(name) => {
+                        let mut root_val = self
+                            .current_scope()
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(RadrArray::new()));
 
-                let mut root_val = self
-                    .current_scope()
-                    .get(&root_name)
-                    .cloned()
-                    .unwrap_or_else(|| Value::Array(RadrArray::new()));
-
-                Self::write_nested_index(&mut root_val, &indices, value)?;
-                self.set_var(&root_name, root_val);
-                Ok(())
+                        Self::write_nested_index(&mut root_val, &indices, value)?;
+                        self.set_var(name, root_val);
+                        Ok(())
+                    }
+                    Expr::MemberAccess { object, member } => {
+                        let obj_val = self.eval_expr(object)?;
+                        let Value::Object(obj_rc) = obj_val else {
+                            return Err(
+                                "[Runtime Error] Tidak bisa mengisi indeks pada tipe bukan object"
+                                    .to_string(),
+                            );
+                        };
+                        {
+                            let b = obj_rc.borrow();
+                            if let Some(def) = self.classes.get(&b.class_name)
+                                && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
+                            {
+                                self.check_visibility(&b.class_name, &pdecl.visibility)?;
+                            }
+                        }
+                        let mut root_val = obj_rc
+                            .borrow()
+                            .properties
+                            .get(member)
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(RadrArray::new()));
+                        Self::write_nested_index(&mut root_val, &indices, value)?;
+                        obj_rc.borrow_mut().properties.insert(member.clone(), root_val);
+                        Ok(())
+                    }
+                    _ => Err("[Runtime Error] Target assignment array tidak valid".to_string()),
+                }
             }
             _ => Err("[Runtime Error] Target assignment tidak valid".to_string()),
         }
@@ -4836,7 +5061,13 @@ impl Interpreter {
         if matches!(val, Value::Null) && matches!(hint, TypeHint::Nullable(_)) { return Ok(()); }
         let ok = match hint {
             TypeHint::Int => matches!(val, Value::Int(_)),
-            TypeHint::Float => matches!(val, Value::Int(_) | Value::Float(_)),
+            TypeHint::Float => {
+                if self.strict_types {
+                    matches!(val, Value::Float(_))
+                } else {
+                    matches!(val, Value::Int(_) | Value::Float(_))
+                }
+            }
             TypeHint::String => matches!(val, Value::String(_)),
             TypeHint::Bool => matches!(val, Value::Bool(_)),
             TypeHint::Array => matches!(val, Value::Array(_)),
@@ -4868,7 +5099,13 @@ impl Interpreter {
     fn validate_param_type_ok(&self, hint: &TypeHint, val: &Value) -> Result<(), String> {
         let ok = match hint {
             TypeHint::Int => matches!(val, Value::Int(_)),
-            TypeHint::Float => matches!(val, Value::Int(_) | Value::Float(_)),
+            TypeHint::Float => {
+                if self.strict_types {
+                    matches!(val, Value::Float(_))
+                } else {
+                    matches!(val, Value::Int(_) | Value::Float(_))
+                }
+            }
             TypeHint::String => matches!(val, Value::String(_)),
             TypeHint::Bool => matches!(val, Value::Bool(_)),
             TypeHint::Array => matches!(val, Value::Array(_)),
@@ -4891,7 +5128,13 @@ impl Interpreter {
         if matches!(val, Value::Null) && matches!(return_type, TypeHint::Nullable(_)) { return Ok(()); }
         let ok = match return_type {
             TypeHint::Int => matches!(val, Value::Int(_)),
-            TypeHint::Float => matches!(val, Value::Int(_) | Value::Float(_)),
+            TypeHint::Float => {
+                if self.strict_types {
+                    matches!(val, Value::Float(_))
+                } else {
+                    matches!(val, Value::Int(_) | Value::Float(_))
+                }
+            }
             TypeHint::String => matches!(val, Value::String(_)),
             TypeHint::Bool => matches!(val, Value::Bool(_)),
             TypeHint::Array => matches!(val, Value::Array(_)),
@@ -4940,6 +5183,18 @@ impl Interpreter {
                 v.join("|")
             }
         }
+    }
+
+    /// Konversi nilai ke string; objek dengan `__toString` memanggil method itu.
+    fn value_to_string(&mut self, val: &Value) -> Result<String, String> {
+        if let Value::Object(obj_rc) = val {
+            let class_name = obj_rc.borrow().class_name.clone();
+            if self.find_method_in_hierarchy(&class_name, "__toString").is_some() {
+                let res = self.call_instance_method(val.clone(), "__toString", Vec::new())?;
+                return Ok(res.to_radr_string());
+            }
+        }
+        Ok(val.to_radr_string())
     }
 
     fn val_type_name(v: &Value) -> String {
