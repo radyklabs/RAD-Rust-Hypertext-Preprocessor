@@ -319,6 +319,10 @@ pub enum Expr {
         arms: Vec<MatchArm>,
     },
     Throw(Box<Expr>),
+    // PHP 8.1 first-class callable syntax: strlen(...)
+    ClosureFromFunction(String),
+    ClosureFromMethod { object: Box<Expr>, method: String },
+    ClosureFromStatic { class_name: String, method: String },
     ArrowFn {
         params: Vec<Param>,
         body: Box<Expr>,

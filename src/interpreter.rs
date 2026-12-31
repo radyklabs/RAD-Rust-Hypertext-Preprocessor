@@ -1557,6 +1557,32 @@ impl Interpreter {
                 self.pending_exception = Some(exc);
                 Err("__RADR_THROW__".to_string())
             }
+            Expr::ClosureFromFunction(name) => {
+                let resolved = self.resolve_function_name(name);
+                let real = if self.functions.contains_key(&resolved) { resolved }
+                    else if self.functions.contains_key(name) { name.clone() }
+                    else { resolved };
+                // builtin or user function: represent as string callable (same as PHP)
+                Ok(Value::String(real))
+            }
+            Expr::ClosureFromMethod { object, method } => {
+                let obj = self.eval_expr(object)?;
+                Ok(Value::Array({
+                    let mut a = RadrArray::new();
+                    a.push(obj);
+                    a.push(Value::String(method.clone()));
+                    a
+                }))
+            }
+            Expr::ClosureFromStatic { class_name, method } => {
+                let class_name = self.resolve_class_keyword(class_name)?;
+                Ok(Value::Array({
+                    let mut a = RadrArray::new();
+                    a.push(Value::String(class_name));
+                    a.push(Value::String(method.clone()));
+                    a
+                }))
+            }
             Expr::StaticAccess { class_name, member } => {
                 let target_class = self.resolve_class_keyword(class_name)?;
                 if let Some(enum_def) = self.enums.get(&target_class) {

@@ -1,0 +1,19 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) { global $fail; if ($got === $want) { echo "ok   $label\n"; } else { echo "FAIL $label\n"; $fail = $fail + 1; } }
+
+$fn = strlen(...);
+check("fcc builtin", $fn("hello"), 5);
+
+function add($a,$b){ return $a+$b; }
+$fn2 = add(...);
+check("fcc user fn", $fn2(2,3), 5);
+
+class C { public function mul($a,$b){ return $a*$b; } static function sub($a,$b){ return $a-$b; } }
+$c = new C();
+$m = $c->mul(...);
+check("fcc method", $m(3,4), 12);
+$s = C::sub(...);
+check("fcc static", $s(10,3), 7);
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }

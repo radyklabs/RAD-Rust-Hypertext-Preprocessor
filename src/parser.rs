@@ -1261,6 +1261,11 @@ impl Parser {
         if !self.check(&TokenKind::RParen) {
             loop {
                 if self.match_kind(&TokenKind::Ellipsis) {
+                    // first-class callable syntax: f(...) — ellipsis immediately before ')'
+                    if self.check(&TokenKind::RParen) && args.is_empty() {
+                        self.advance(); // ')'
+                        return Ok(vec![Arg { name: None, value: Expr::Spread(Box::new(Expr::Literal(Literal::Null))) }]);
+                    }
                     args.push(Arg { name: None, value: Expr::Spread(Box::new(self.parse_expression()?)) });
                 } else {
                     // named arg: identifier ':' expr (but not class-const-like cases; keep conservative)
@@ -1290,6 +1295,10 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen")?;
         Ok(args)
+    }
+
+    fn is_first_class_callable(args: &[Arg]) -> bool {
+        args.len() == 1 && matches!(&args[0], Arg { name: None, value: Expr::Spread(inner) } if matches!(inner.as_ref(), Expr::Literal(Literal::Null)))
     }
 
     /// `function ($x) use ($tax) { ... }` sebagai ekspresi.
@@ -1721,11 +1730,15 @@ impl Parser {
                     self.expect_identifier("Diharapkan nama properti atau method setelah '->'")?;
                 if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
-                    expr = Expr::MethodCall {
-                        object: Box::new(expr),
-                        method: member,
-                        args,
-                    };
+                    if Self::is_first_class_callable(&args) {
+                        expr = Expr::ClosureFromMethod { object: Box::new(expr), method: member };
+                    } else {
+                        expr = Expr::MethodCall {
+                            object: Box::new(expr),
+                            method: member,
+                            args,
+                        };
+                    }
                 } else {
                     expr = Expr::MemberAccess {
                         object: Box::new(expr),
@@ -1923,11 +1936,15 @@ impl Parser {
                             self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
                         if self.match_kind(&TokenKind::LParen) {
                             let args = self.parse_call_args()?;
-                            Ok(Expr::StaticCall {
-                                class_name: name,
-                                method: member_name,
-                                args,
-                            })
+                            if Self::is_first_class_callable(&args) {
+                                Ok(Expr::ClosureFromStatic { class_name: name.clone(), method: member_name })
+                            } else {
+                                Ok(Expr::StaticCall {
+                                    class_name: name,
+                                    method: member_name,
+                                    args,
+                                })
+                            }
                         } else {
                             Ok(Expr::StaticAccess {
                                 class_name: name,
@@ -1958,11 +1975,15 @@ impl Parser {
                             self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
                         if self.match_kind(&TokenKind::LParen) {
                             let args = self.parse_call_args()?;
-                            Ok(Expr::StaticCall {
-                                class_name: name,
-                                method: member_name,
-                                args,
-                            })
+                            if Self::is_first_class_callable(&args) {
+                                Ok(Expr::ClosureFromStatic { class_name: name.clone(), method: member_name })
+                            } else {
+                                Ok(Expr::StaticCall {
+                                    class_name: name,
+                                    method: member_name,
+                                    args,
+                                })
+                            }
                         } else {
                             Ok(Expr::StaticAccess {
                                 class_name: name,
@@ -1972,7 +1993,11 @@ impl Parser {
                     }
                 } else if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
-                    Ok(Expr::Call { callee: name, args })
+                    if Self::is_first_class_callable(&args) {
+                        Ok(Expr::ClosureFromFunction(name))
+                    } else {
+                        Ok(Expr::Call { callee: name, args })
+                    }
                 } else if name == "__LINE__" {
                     Ok(Expr::Literal(Literal::Int(line as i64)))
                 } else {
