@@ -374,6 +374,12 @@ impl Lexer {
                     } else {
                         TokenKind::LtEq
                     }
+                } else if self.peek() == Some('<') && self.peek_next() == Some('<') {
+                    // Heredoc / Nowdoc: <<<LABEL or <<<'LABEL'
+                    self.advance(); // '<'
+                    self.advance(); // '<'
+                    let kind = self.read_heredoc(line)?;
+                    return Ok(Token { kind, line });
                 } else {
                     TokenKind::Lt
                 }
@@ -505,6 +511,120 @@ impl Lexer {
             "instanceof" => TokenKind::Instanceof,
             _ => TokenKind::Identifier(word),
         }
+    }
+
+    fn read_heredoc(&mut self, start_line: usize) -> Result<TokenKind, String> {
+        // Skip optional spaces/tabs after <<<
+        while let Some(c) = self.peek() {
+            if c == ' ' || c == '\t' { self.advance(); } else { break; }
+        }
+        // Label: bare, "LABEL", or 'LABEL' (nowdoc)
+        let (label, interpolated) = if self.peek() == Some('\'') {
+            self.advance();
+            let mut label = String::new();
+            while let Some(c) = self.advance() {
+                if c == '\'' { break; }
+                label.push(c);
+            }
+            (label, false)
+        } else if self.peek() == Some('"') {
+            self.advance();
+            let mut label = String::new();
+            while let Some(c) = self.advance() {
+                if c == '"' { break; }
+                label.push(c);
+            }
+            (label, true)
+        } else {
+            let mut label = String::new();
+            while let Some(c) = self.peek() {
+                if Self::is_ident_continue(c) { label.push(self.advance().unwrap()); }
+                else { break; }
+            }
+            (label, true)
+        };
+        if label.is_empty() {
+            return Err(format!("[Lexer Error] Baris {}: Label heredoc/nowdoc kosong", start_line));
+        }
+        // consume rest of line after label
+        while let Some(c) = self.peek() {
+            if c == '\n' { self.advance(); break; }
+            if c == '\r' { self.advance(); if self.peek() == Some('\n') { self.advance(); } break; }
+            if c == ' ' || c == '\t' { self.advance(); continue; }
+            break;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        while !self.is_at_end() {
+            // check for closing line (possibly indented)
+            let mut i = self.pos;
+            // skip leading spaces/tabs for flexible closing
+            let mut indent = String::new();
+            while i < self.chars.len() && (self.chars[i] == ' ' || self.chars[i] == '\t') {
+                indent.push(self.chars[i]); i += 1;
+            }
+            let mut j = i;
+            let mut maybe = String::new();
+            while j < self.chars.len() && Self::is_ident_continue(self.chars[j]) {
+                maybe.push(self.chars[j]); j += 1;
+            }
+            if maybe == label {
+                // must be followed by newline/semicolon/EOF
+                let next = self.chars.get(j).copied();
+                if next.is_none() || next == Some('\n') || next == Some('\r') || next == Some(';') || next == Some(',') || next == Some(')') {
+                    // close: push current accumulated line
+                    // but don't consume the terminator char after label except newline consumed by normal flow; keep ;/,/) for parser
+                    // advance pos to j (end of label), do not consume trailing newline/semicolon
+                    // But first, if cur is not empty, it's the last content line
+                    if !cur.is_empty() || !lines.is_empty() {
+                        // cur may be empty if closing is right after newline
+                    }
+                    // remove common indent from content? PHP flexible heredoc strips indent of closing marker
+                    let strip = indent.clone();
+                    self.pos = j;
+                    self.line += 0;
+                    // do not consume semicolon — parser will see it
+                    // but consume optional newline after label? PHP allows ; after
+                    if self.peek() == Some('\n') { /* leave for normal scanning? actually better consume */ }
+                    // build result: join content lines; cur is content on the closing-marker line (usually empty)
+                    let mut all: Vec<String> = lines.clone();
+                    let stripped_cur = cur.strip_prefix(&strip).unwrap_or(&cur).to_string();
+                    // Only include cur if it's not the empty line before the closing marker
+                    // (cur is empty when closing marker is on its own line)
+                    if !stripped_cur.is_empty() || lines.is_empty() {
+                        // empty heredoc case or content on same visual line (rare) - keep
+                        if !(stripped_cur.is_empty() && !lines.is_empty()) {
+                            all.push(stripped_cur);
+                        }
+                    }
+                    let mut out = String::new();
+                    for (i, l) in all.iter().enumerate() {
+                        let stripped = l.strip_prefix(&strip).unwrap_or(l);
+                        if i > 0 { out.push('\n'); }
+                        out.push_str(stripped);
+                    }
+                    if interpolated {
+                        // parse_interpolated_string() scans for $name / ${...}
+                        return Ok(TokenKind::InterpolatedString(out));
+                    } else {
+                        return Ok(TokenKind::StringLit(out));
+                    }
+                }
+            }
+            // read one char into cur
+            let ch = self.advance().unwrap();
+            if ch == '\n' {
+                lines.push(cur);
+                cur = String::new();
+            } else if ch == '\r' {
+                lines.push(cur);
+                cur = String::new();
+                if self.peek() == Some('\n') { self.advance(); }
+            } else {
+                cur.push(ch);
+            }
+        }
+        Err(format!("[Lexer Error] Baris {}: Heredoc/nowdoc '{}' tidak ditutup", start_line, label))
     }
 
     fn read_number(&mut self, first: char) -> Result<TokenKind, String> {
