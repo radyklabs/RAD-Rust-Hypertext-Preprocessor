@@ -67,10 +67,12 @@ pub enum TokenKind {
     QuestionMark,
     ThinArrow,   // ->
     DoubleColon, // ::
+    Backslash,   // \
     Interface,
     Implements,
     Trait,
     Use,
+    Namespace,
     Enum,
     Case,
     Try,
@@ -386,6 +388,7 @@ impl Lexer {
                     TokenKind::Pipe
                 }
             }
+            '\\' => TokenKind::Backslash,
             '"' | '\'' => self.read_string(ch)?,
             '$' => self.read_variable()?,
             c if c.is_ascii_digit() => self.read_number(c)?,
@@ -486,6 +489,7 @@ impl Lexer {
             "implements" => TokenKind::Implements,
             "trait" => TokenKind::Trait,
             "use" => TokenKind::Use,
+            "namespace" => TokenKind::Namespace,
             "enum" => TokenKind::Enum,
             "try" => TokenKind::Try,
             "catch" => TokenKind::Catch,

@@ -84,6 +84,13 @@ pub struct Interpreter {
     pub session_data: HashMap<String, HashMap<String, Value>>,
     pub session_id: Option<String>,
     pub session_started: bool,
+    // Phase 4: namespace resolution
+    current_namespace: Option<String>,
+    use_aliases: HashMap<String, String>,
+    use_function_aliases: HashMap<String, String>,
+    use_const_aliases: HashMap<String, String>,
+    #[allow(dead_code)] // ponytail: spl_autoload_register not wired yet
+    autoloaders: Vec<Value>,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -453,6 +460,11 @@ impl Interpreter {
             session_data: HashMap::new(),
             session_id: None,
             session_started: false,
+            current_namespace: None,
+            use_aliases: HashMap::new(),
+            use_function_aliases: HashMap::new(),
+            use_const_aliases: HashMap::new(),
+            autoloaders: Vec::new(),
         };
         // Predefined constants (values from php-src)
         interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
@@ -623,6 +635,48 @@ impl Interpreter {
             }
             Stmt::DeclareStrict(enabled) => {
                 self.strict_types = *enabled;
+                Ok(ControlFlow::None)
+            }
+            Stmt::Namespace { name, body } => {
+                let prev = self.current_namespace.clone();
+                let new_ns = name.as_ref().map(|n| n.trim_start_matches('\\').to_string());
+                self.current_namespace = new_ns;
+                if let Some(stmts) = body {
+                    let res = self.execute_block(stmts);
+                    self.current_namespace = prev;
+                    return res;
+                }
+                // statement form: namespace persists to EOF (file scope restored by include)
+                Ok(ControlFlow::None)
+            }
+            Stmt::Use { imports } => {
+                for imp in imports {
+                    let full = imp.path.trim_start_matches('\\').to_string();
+                    let alias = imp.alias.clone().unwrap_or_else(|| {
+                        full.rsplit('\\').next().unwrap_or(&full).to_string()
+                    });
+                    self.use_aliases.insert(alias, full);
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::UseFunction { imports } => {
+                for imp in imports {
+                    let full = imp.path.trim_start_matches('\\').to_string();
+                    let alias = imp.alias.clone().unwrap_or_else(|| {
+                        full.rsplit('\\').next().unwrap_or(&full).to_string()
+                    });
+                    self.use_function_aliases.insert(alias, full);
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::UseConst { imports } => {
+                for imp in imports {
+                    let full = imp.path.trim_start_matches('\\').to_string();
+                    let alias = imp.alias.clone().unwrap_or_else(|| {
+                        full.rsplit('\\').next().unwrap_or(&full).to_string()
+                    });
+                    self.use_const_aliases.insert(alias, full);
+                }
                 Ok(ControlFlow::None)
             }
             Stmt::Echo(exprs) => {
@@ -902,6 +956,7 @@ impl Interpreter {
                 Ok(ControlFlow::None)
             }
             Stmt::Function { name, params, body, return_type } => {
+                let name = self.qualify_decl_name(name);
                 self.functions.insert(
                     name.clone(),
                     Value::UserFunction {
@@ -927,6 +982,7 @@ impl Interpreter {
                 Ok(ControlFlow::Return(val))
             }
             Stmt::InterfaceDecl { name, methods } => {
+                let name = self.qualify_decl_name(name);
                 self.interfaces.insert(
                     name.clone(),
                     InterfaceDef {
@@ -940,6 +996,7 @@ impl Interpreter {
                 properties,
                 methods,
             } => {
+                let name = self.qualify_decl_name(name);
                 self.traits.insert(
                     name.clone(),
                     TraitDef {
@@ -961,11 +1018,15 @@ impl Interpreter {
                 constants,
                 methods,
             } => {
+                let name = self.qualify_decl_name(name);
+                let parent = parent.as_ref().map(|p| self.resolve_class_name(p));
+                let interfaces: Vec<String> = interfaces.iter().map(|i| self.resolve_class_name(i)).collect();
+                let traits: Vec<String> = traits.iter().map(|t| self.resolve_class_name(t)).collect();
                 let mut merged_props = Vec::new();
                 let mut method_map = HashMap::new();
 
                 for trait_name in traits {
-                    let t_def = self.traits.get(trait_name).cloned().ok_or_else(|| {
+                    let t_def = self.traits.get(trait_name.as_str()).cloned().ok_or_else(|| {
                         format!("[Fatal Error] Trait '{}' tidak ditemukan", trait_name)
                     })?;
                     merged_props.extend(t_def.properties);
@@ -1029,7 +1090,7 @@ impl Interpreter {
                     },
                 );
 
-                self.validate_interfaces(name, interfaces)?;
+                self.validate_interfaces(&name, &interfaces)?;
                 // final class tidak boleh diturunkan
                 #[allow(clippy::collapsible_if)]
                 if let Some(parent_name) = &parent {
@@ -1051,6 +1112,8 @@ impl Interpreter {
                 cases,
                 methods,
             } => {
+                let name = self.qualify_decl_name(name);
+                let interfaces: Vec<String> = interfaces.iter().map(|i| self.resolve_class_name(i)).collect();
                 let mut eval_cases = Vec::new();
                 for c in cases {
                     let val_opt = match (&backed_type, &c.value) {
@@ -1096,7 +1159,7 @@ impl Interpreter {
                 }
 
                 for iface_name in interfaces {
-                    let iface = self.interfaces.get(iface_name).cloned().ok_or_else(|| {
+                    let iface = self.interfaces.get(iface_name.as_str()).cloned().ok_or_else(|| {
                         format!("[Fatal Error] Interface '{}' tidak ditemukan", iface_name)
                     })?;
                     for sig in &iface.methods {
@@ -1282,11 +1345,27 @@ impl Interpreter {
                 self.invoke_callable(callable, eval_args)
             }
             Expr::Spread(inner) => self.eval_expr(inner),
-            Expr::ConstantAccess(name) => self
-                .global_constants
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("[Runtime Error] Konstanta '{}' belum didefinisikan", name)),
+            Expr::ConstantAccess(name) => {
+                // Magic constants
+                let magic = match name.as_str() {
+                    "__NAMESPACE__" => Some(Value::String(self.current_namespace.clone().unwrap_or_default())),
+                    "__FILE__" => Some(Value::String(self.current_file.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
+                    "__DIR__" => Some(Value::String(self.current_file.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
+                    "__LINE__" => Some(Value::Int(0)), // ponytail: line not tracked in AST; upgrade to carry spans
+                    "__FUNCTION__" => Some(Value::String(String::new())),
+                    "__METHOD__" => Some(Value::String(String::new())),
+                    "__CLASS__" => Some(Value::String(self.class_stack.last().cloned().unwrap_or_default())),
+                    _ => None,
+                };
+                if let Some(v) = magic { return Ok(v); }
+                let resolved = self.resolve_const_name(name);
+                self
+                    .global_constants
+                    .get(&resolved)
+                    .or_else(|| self.global_constants.get(name))
+                    .cloned()
+                    .ok_or_else(|| format!("[Runtime Error] Konstanta '{}' belum didefinisikan", name))
+            }
             Expr::ArrayDestructure { targets, value } => {
                 let src = self.eval_expr(value)?;
                 let arr = match src {
@@ -1331,7 +1410,8 @@ impl Interpreter {
                 for a in args {
                     self.push_args(a, &mut eval_args)?;
                 }
-                self.instantiate_class(class_name, eval_args)
+                let class_name = self.resolve_class_name(class_name);
+                self.instantiate_class(&class_name, eval_args)
             }
             Expr::AnonymousClass { parent, interfaces, properties, methods } => {
                 let mut props = HashMap::new();
@@ -1777,8 +1857,20 @@ impl Interpreter {
         let stmts = parser.parse()?;
 
         let prev_file = self.current_file.replace(canon);
+        let prev_ns = self.current_namespace.clone();
+        let prev_use = self.use_aliases.clone();
+        let prev_use_fn = self.use_function_aliases.clone();
+        let prev_use_const = self.use_const_aliases.clone();
+        self.current_namespace = None;
+        self.use_aliases.clear();
+        self.use_function_aliases.clear();
+        self.use_const_aliases.clear();
         let exec_res = self.execute_block(&stmts);
         self.current_file = prev_file;
+        self.current_namespace = prev_ns;
+        self.use_aliases = prev_use;
+        self.use_function_aliases = prev_use_fn;
+        self.use_const_aliases = prev_use_const;
 
         match exec_res? {
             ControlFlow::Return(val) => Ok(val),
@@ -1909,7 +2001,10 @@ impl Interpreter {
             return Ok(res);
         }
 
-        let func_val = if let Some(f) = self.functions.get(callee).cloned() {
+        let resolved = self.resolve_function_name(callee);
+        let func_val = if let Some(f) = self.functions.get(&resolved).cloned() {
+            f
+        } else if let Some(f) = self.functions.get(callee).cloned() {
             f
         } else if let Ok(v) = self.get_var(callee) {
             v
@@ -3826,7 +3921,8 @@ impl Interpreter {
             }
             "class_exists" => {
                 let cls_name = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
-                Ok(Some(Value::Bool(self.classes.contains_key(&cls_name))))
+                let resolved = self.resolve_class_name(&cls_name);
+                Ok(Some(Value::Bool(self.classes.contains_key(&resolved) || self.classes.contains_key(&cls_name))))
             }
             "method_exists" => {
                 if args.len() < 2 {
@@ -3898,6 +3994,87 @@ impl Interpreter {
 
     // --- Helper OOP, Enum & Exception ---
 
+    fn resolve_name(&self, name: &str, aliases: &HashMap<String, String>) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        // qualified: Foo\Bar -> check first segment alias
+        if let Some((first, rest)) = name.split_once('\\') {
+            if let Some(mapped) = aliases.get(first) {
+                let base = mapped.trim_start_matches('\\');
+                return format!("{}\\{}", base, rest);
+            }
+            return match &self.current_namespace {
+                Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+                _ => name.to_string(),
+            };
+        }
+        // unqualified
+        if let Some(mapped) = aliases.get(name) {
+            return mapped.trim_start_matches('\\').to_string();
+        }
+        match &self.current_namespace {
+            Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+            _ => name.to_string(),
+        }
+    }
+
+    fn resolve_class_name(&self, name: &str) -> String {
+        self.resolve_name(name, &self.use_aliases)
+    }
+
+    fn qualify_decl_name(&self, name: &str) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        match &self.current_namespace {
+            Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+            _ => name.to_string(),
+        }
+    }
+
+    fn resolve_function_name(&self, name: &str) -> String {
+        // unqualified function: try current ns then global — simplified: use global if unqualified
+        // but honour explicit alias / qualified
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        if let Some((first, rest)) = name.split_once('\\') {
+            if let Some(mapped) = self.use_function_aliases.get(first) {
+                return format!("{}\\{}", mapped.trim_start_matches('\\'), rest);
+            }
+            // qualified function resolves relative to current namespace
+            return match &self.current_namespace {
+                Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+                _ => name.to_string(),
+            };
+        }
+        if let Some(mapped) = self.use_function_aliases.get(name) {
+            return mapped.trim_start_matches('\\').to_string();
+        }
+        // unqualified function: PHP falls back to global; we keep as-is
+        name.to_string()
+    }
+
+    fn resolve_const_name(&self, name: &str) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        if let Some((first, rest)) = name.split_once('\\') {
+            if let Some(mapped) = self.use_const_aliases.get(first) {
+                return format!("{}\\{}", mapped.trim_start_matches('\\'), rest);
+            }
+            return match &self.current_namespace {
+                Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+                _ => name.to_string(),
+            };
+        }
+        if let Some(mapped) = self.use_const_aliases.get(name) {
+            return mapped.trim_start_matches('\\').to_string();
+        }
+        name.to_string()
+    }
+
     fn resolve_class_keyword(&self, name: &str) -> Result<String, String> {
         match name {
             "static" => self
@@ -3925,7 +4102,7 @@ impl Interpreter {
                     format!("[Runtime Error] Class '{}' tidak memiliki parent class", current)
                 })
             }
-            other => Ok(other.to_string()),
+            other => Ok(self.resolve_class_name(other)),
         }
     }
 

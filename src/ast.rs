@@ -1,7 +1,26 @@
 #[derive(Debug, Clone, PartialEq)]
+pub struct UseImport {
+    pub path: String,
+    pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     RawHtml(String),
     DeclareStrict(bool),
+    Namespace {
+        name: Option<String>,
+        body: Option<Vec<Stmt>>,
+    },
+    Use {
+        imports: Vec<UseImport>,
+    },
+    UseFunction {
+        imports: Vec<UseImport>,
+    },
+    UseConst {
+        imports: Vec<UseImport>,
+    },
     Echo(Vec<Expr>),
     ExprEval(Expr),
     If {

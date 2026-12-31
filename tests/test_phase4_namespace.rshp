@@ -1,0 +1,64 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+// --- namespace + qualified class ---
+namespace App\Models {
+    class User {
+        public string $name;
+        public function __construct(string $n) { $this->name = $n; }
+        public function greet() { return "hi " . $this->name; }
+    }
+    function answer() { return 42; }
+    const VER = 1;
+}
+
+namespace App\Controllers {
+    use App\Models\User;
+    use App\Models\User as U;
+    $u = new User("A");
+    check("use import new", $u->greet(), "hi A");
+    $u2 = new U("B");
+    check("use alias new", $u2->name, "B");
+    check("instanceof imported", $u instanceof User, true);
+}
+
+namespace {
+    // global namespace
+    $u = new \App\Models\User("G");
+    check("FQN new from global", $u->greet(), "hi G");
+    check("FQN instanceof", $u instanceof \App\Models\User, true);
+
+    // magic constants
+    check("__NAMESPACE__ global", __NAMESPACE__, "");
+
+    // group use
+    // (group tested via statement-form below)
+}
+
+// group use statement form
+namespace App\Svc {
+    class A { public static function v() { return "A"; } }
+    class B { public static function v() { return "B"; } }
+}
+
+namespace {
+    use App\Svc\{A, B as Bee};
+    check("group use A", A::v(), "A");
+    check("group use alias B", Bee::v(), "B");
+    check("__NAMESPACE__ global after blocks", __NAMESPACE__, "");
+}
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}
