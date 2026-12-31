@@ -274,6 +274,12 @@ pub enum IncludeKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Attribute {
+    pub name: String,
+    pub args: Vec<Arg>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Arg {
     pub name: Option<String>,
     pub value: Expr,

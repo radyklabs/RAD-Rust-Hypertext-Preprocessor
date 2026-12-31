@@ -1,5 +1,5 @@
 use crate::ast::{
-    Arg, ArrayEntry, ArrayPatternEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
+    Arg, ArrayEntry, ArrayPatternEntry, Attribute, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
     IncludeKind, Literal, MatchArm, MethodDecl, MethodSignature, Param, PropertyDecl, Stmt,
     SwitchCase, TypeHint, UnaryOp, UseImport, Visibility,
 };
@@ -26,6 +26,8 @@ impl Parser {
     // --- Parsing Statements ---
 
     fn parse_statement(&mut self) -> Result<Stmt, String> {
+        // PHP 8 attributes: accepted and ignored at runtime
+        let _attrs = self.parse_attributes()?;
         match &self.peek().kind {
             TokenKind::RawHtml(_) => {
                 if let TokenKind::RawHtml(html) = self.advance().kind.clone() {
@@ -538,6 +540,8 @@ impl Parser {
         let mut methods = Vec::new();
 
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            // attributes on members: accepted, runtime ignored
+            let _member_attrs = self.parse_attributes()?;
             if self.match_kind(&TokenKind::Use) {
                 let mut used = self.parse_identifier_list()?;
                 self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah 'use Trait'")?;
@@ -1083,6 +1087,7 @@ impl Parser {
         let mut params = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
+                let _param_attrs = self.parse_attributes()?;
                 let variadic = self.match_kind(&TokenKind::Ellipsis);
                 // Constructor property promotion: `public`/`private`/`protected` [+ `readonly`]
                 let mut promotion_visibility = None;
@@ -1256,6 +1261,25 @@ impl Parser {
         out
     }
     /// Dipanggil setelah '(' dikonsumsi; mengembalikan argumen sampai ')'.
+    /// Parse and consume PHP 8 attributes: #[Name, Name(args)] — accepted, runtime ignored.
+    fn parse_attributes(&mut self) -> Result<Vec<Attribute>, String> {
+        let mut attrs = Vec::new();
+        while self.match_kind(&TokenKind::AttributeStart) {
+            loop {
+                let name = self.parse_qualified_name_any("Diharapkan nama atribut")?;
+                let args = if self.match_kind(&TokenKind::LParen) {
+                    self.parse_call_args()?
+                } else {
+                    Vec::new()
+                };
+                attrs.push(Attribute { name, args });
+                if !self.match_kind(&TokenKind::Comma) { break; }
+            }
+            self.expect(&TokenKind::RBracket, "Diharapkan ']' penutup atribut")?;
+        }
+        Ok(attrs)
+    }
+
     fn parse_call_args(&mut self) -> Result<Vec<Arg>, String> {
         let mut args = Vec::new();
         if !self.check(&TokenKind::RParen) {

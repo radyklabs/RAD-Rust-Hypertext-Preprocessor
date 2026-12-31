@@ -10,12 +10,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ### Added
 
-#### Language (Phase 5A, in progress)
+#### Language (Phase 5A, core)
 - Nullsafe operator `?->` for property/method access (short-circuits to `null` when left side is `null`).
 - `throw` as expression (`Expr::Throw`) — usable in `??`/`?:`/`match` arms and other expression positions.
 - Heredoc/nowdoc strings (`<<<LABEL` / `<<<'LABEL'`), with interpolation for heredoc and literal body for nowdoc.
 - Named arguments for user-defined functions, methods, static methods, and constructors (`name: value`, reorder/skip defaults).
 - First-class callable syntax `fn(...)` / `$obj->m(...)` / `Class::m(...)` (PHP 8.1).
+- PHP 8 attributes `#[Attr]` / `#[Attr(args)]` accepted on declarations/params/members (parsed and ignored; not stored/reflected at runtime).
 
 #### Standard library (Phase 5B, core)
 - Scalar conversion/introspection: `intval()`, `floatval()`/`doubleval()`, `strval()`, `boolval()`, `gettype()`.

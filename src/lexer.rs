@@ -69,6 +69,7 @@ pub enum TokenKind {
     NullsafeArrow, // ?->
     DoubleColon,  // ::
     Backslash,    // \
+    AttributeStart, // #[
     Interface,
     Implements,
     Trait,
@@ -350,6 +351,11 @@ impl Lexer {
                 }
             }
             '@' => TokenKind::At,
+            '#' => {
+                if self.match_char('[') { TokenKind::AttributeStart } else {
+                    return Err(format!("[Lexer Error] Baris {}: '#' tidak dikenal (gunakan #[... untuk atribut)", self.line));
+                }
+            },
             '?' => {
                 if self.match_char('?') {
                     if self.match_char('=') {
@@ -784,8 +790,9 @@ impl Lexer {
                 }
             }
 
-            // Komentar satu baris: // atau #
-            if self.match_str("//") || self.match_char('#') {
+            // Komentar satu baris: // atau # (tapi bukan #[ attribute)
+            if self.match_str("//") || (self.peek() == Some('#') && self.peek_next() != Some('[')) {
+                if self.peek() == Some('#') { self.advance(); }
                 while let Some(c) = self.peek() {
                     if c == '\n' {
                         break;

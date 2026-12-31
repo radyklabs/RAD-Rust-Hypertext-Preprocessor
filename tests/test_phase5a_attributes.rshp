@@ -1,0 +1,23 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) { global $fail; if ($got === $want) { echo "ok   $label\n"; } else { echo "FAIL $label\n"; $fail = $fail + 1; } }
+
+#[Route("/hi")]
+function hi() { return "hi"; }
+
+#[Table("users")]
+class U {
+    #[Id]
+    public $id = 1;
+    #[Column("name")]
+    public $name = "x";
+    #[Getter]
+    public function getName() { return $this->name; }
+}
+
+check("attr function runs", hi(), "hi");
+$u = new U();
+check("attr class runs", $u->getName(), "x");
+check("attr prop", $u->id, 1);
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }
