@@ -27,6 +27,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Validation: `filter_var()` minimal (VALIDATE_INT/EMAIL/URL/BOOLEAN, SANITIZE_NUMBER_INT/EMAIL, default pass-through).
 - Misc: `parse_ini_string()`.
 
+#### Web runtime (Phase 5C, in progress)
+- Cookie header parsed into `$_COOKIE`.
+- Request headers exposed as `$_SERVER['HTTP_*']`.
+- Request body size limit (8MB) -> `413 Payload Too Large`.
+- `multipart/form-data` parsing -> `$_POST` + `$_FILES` (tmp upload file); added `is_uploaded_file()` / `move_uploaded_file()`.
+- File-backed session persistence (`/tmp/rshp_sessions/<id>.json`) keyed by `RSHPSESSID` cookie; session saved on request end when started.
+
 ### Deferred (5B)
 - `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).
 - `DateTimeImmutable` class (large object model; prefer procedural `date_*` additions when needed).

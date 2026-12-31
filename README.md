@@ -24,7 +24,7 @@
 | Category | Features |
 |----------|----------|
 | **Templating** | First-class HTML templating with `<?rshp ... ?>` code blocks, mixed HTML mode |
-| **HTTP Server** | Built-in zero-config dev server (`rshp serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_SERVER` |
+| **HTTP Server** | Built-in zero-config dev server (`rshp serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_COOKIE`/`$_FILES`/`$_SERVER` (`HTTP_*`), multipart uploads, file-backed sessions |
 | **Database** | Embedded SQLite via `rusqlite` with parameterized queries (`db_exec`, `db_query`) |
 | **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof`, string interpolation, `declare(strict_types=1)` |
 | **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions, `public`/`protected`/`private`, `abstract`/`final`/`readonly`, type hints + return types, constructor promotion, anonymous classes, magic methods, Late Static Binding |

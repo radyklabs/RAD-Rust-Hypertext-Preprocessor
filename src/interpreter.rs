@@ -4048,6 +4048,24 @@ impl Interpreter {
                 Ok(Some(Value::Int(conn.last_insert_rowid())))
             }
             // --- Filesystem & Output ---
+            "is_uploaded_file" => {
+                let p = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let rp = self.resolve_relative_path(&p);
+                // minimal: accept files in temp dir created by rshp upload
+                let ok = rp.exists() && p.contains("rshp_upload_");
+                Ok(Some(Value::Bool(ok)))
+            }
+            "move_uploaded_file" => {
+                let from = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                if !from.contains("rshp_upload_") { return Ok(Some(Value::Bool(false))); }
+                let rp_to = self.resolve_relative_path(&to);
+                if let Some(parent) = rp_to.parent() { let _ = std::fs::create_dir_all(parent); }
+                match std::fs::rename(&from, &rp_to).or_else(|_| { std::fs::copy(&from, &rp_to).map(|_| { let _ = std::fs::remove_file(&from); }) }) {
+                    Ok(_) => Ok(Some(Value::Bool(true))),
+                    Err(_) => Ok(Some(Value::Bool(false))),
+                }
+            }
             "file_exists" => {
                 let path = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let resolved = self.resolve_relative_path(&path);

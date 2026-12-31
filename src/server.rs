@@ -108,6 +108,8 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     // Baca HTTP Headers sampai baris kosong
     let mut content_length: usize = 0;
     let mut content_type = String::new();
+    let mut cookie_header = String::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut header_line = String::new();
         reader
@@ -118,22 +120,31 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("Content-Length") {
-                content_length = v.trim().parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("Content-Type") {
-                content_type = v.trim().to_string();
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("Content-Length") {
+                content_length = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("Content-Type") {
+                content_type = val.clone();
+            } else if key.eq_ignore_ascii_case("Cookie") {
+                cookie_header = val.clone();
             }
+            headers.push((key, val));
         }
     }
 
-    // Baca HTTP Request Body jika ada
+    // Baca HTTP Request Body jika ada (size limit)
+    const MAX_BODY: usize = 8 * 1024 * 1024;
     let mut raw_body = String::new();
+    let mut raw_body_bytes: Vec<u8> = Vec::new();
     if content_length > 0 {
-        let mut body_buf = vec![0u8; content_length];
-        reader
-            .read_exact(&mut body_buf)
-            .map_err(|e| format!("Gagal membaca request body: {}", e))?;
-        raw_body = String::from_utf8_lossy(&body_buf).into_owned();
+        if content_length > MAX_BODY {
+            send_response(&mut stream, 413, &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())], b"413 Payload Too Large")?;
+            return Ok(());
+        }
+        raw_body_bytes = vec![0u8; content_length];
+        reader.read_exact(&mut raw_body_bytes).map_err(|e| format!("Gagal membaca request body: {}", e))?;
+        raw_body = String::from_utf8_lossy(&raw_body_bytes).into_owned();
     }
 
     let (raw_path, query_str) = match raw_uri.split_once('?') {
@@ -179,17 +190,20 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             .map_err(|e| format!("Gagal membaca file .rshp: {}", e))?;
 
         let get_array = parse_query_string(query_str);
-        let post_array = if content_type.contains("application/x-www-form-urlencoded") {
-            parse_query_string(&raw_body)
+        let cookie_array = parse_cookie_header(&cookie_header);
+        let (post_array, files_array) = if content_type.contains("application/x-www-form-urlencoded") {
+            (parse_query_string(&raw_body), RadrArray::new())
+        } else if content_type.contains("multipart/form-data") {
+            parse_multipart(&content_type, &raw_body_bytes)
         } else {
-            RadrArray::new()
+            (RadrArray::new(), RadrArray::new())
         };
 
         let mut request_array = get_array.clone();
         for (k, v) in &post_array.entries {
             request_array.set(k.clone(), v.clone());
         }
-
+        // $_COOKIE merged into $_REQUEST? PHP default request_order GPC; keep simple: don't override.
         let mut server_array = RadrArray::new();
         server_array.set(
             ArrayKey::Str("REQUEST_METHOD".to_string()),
@@ -201,16 +215,21 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         );
         server_array.set(
             ArrayKey::Str("CONTENT_TYPE".to_string()),
-            Value::String(content_type),
+            Value::String(content_type.clone()),
         );
         server_array.set(
             ArrayKey::Str("RAW_BODY".to_string()),
-            Value::String(raw_body),
+            Value::String(raw_body.clone()),
         );
         server_array.set(
             ArrayKey::Str("SCRIPT_FILENAME".to_string()),
             Value::String(target_file.display().to_string()),
         );
+        // expose headers as HTTP_*
+        for (k,v) in &headers {
+            let name = "HTTP_".to_string() + &k.to_uppercase().replace('-', "_");
+            server_array.set(ArrayKey::Str(name), Value::String(v.clone()));
+        }
 
         match execute_radr_web(
             &source,
@@ -218,7 +237,10 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             get_array,
             post_array,
             request_array,
+            cookie_array,
+            files_array,
             server_array,
+            cookie_header.clone(),
         ) {
             Ok((status, mut headers, body)) => {
                 println!("[{}] {} {}", status, method, raw_uri);
@@ -266,13 +288,17 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
 
 type WebExecResult = Result<(u16, Vec<(String, String)>, String), String>;
 
+#[allow(clippy::too_many_arguments)]
 fn execute_radr_web(
     source: &str,
     script_path: &Path,
     get_vars: RadrArray,
     post_vars: RadrArray,
     request_vars: RadrArray,
+    cookie_vars: RadrArray,
+    files_vars: RadrArray,
     server_vars: RadrArray,
+    cookie_header: String,
 ) -> WebExecResult {
     let mut lexer = Lexer::new(source);
     let tokens = lexer.tokenize()?;
@@ -285,25 +311,50 @@ fn execute_radr_web(
     interpreter.set_global("_GET", Value::Array(get_vars));
     interpreter.set_global("_POST", Value::Array(post_vars));
     interpreter.set_global("_REQUEST", Value::Array(request_vars));
+    interpreter.set_global("_COOKIE", Value::Array(cookie_vars));
+    interpreter.set_global("_FILES", Value::Array(files_vars));
     interpreter.set_global("_SERVER", Value::Array(server_vars));
-    interpreter.set_global("_SESSION", Value::Array(RadrArray::new()));
-
-    match interpreter.run(&ast) {
-        Ok(output) => {
-            // persist $_SESSION back to session store
-            if interpreter.session_started && let Some(ref id) = interpreter.session_id && let Ok(Value::Array(arr)) = interpreter.get_var("_SESSION") {
-                let map: HashMap<String, Value> = arr.entries.into_iter().map(|(k,v)| match k { ArrayKey::Str(s)=>(s,v), ArrayKey::Int(i)=>(i.to_string(),v) }).collect();
-                interpreter.session_data.insert(id.clone(), map);
-            }
-            Ok((interpreter.response_status, interpreter.response_headers, output))
+    // load session from cookie (file-backed)
+    let sid = cookie_get(&cookie_header, "RSHPSESSID");
+    if let Some(ref id) = sid {
+        interpreter.session_id = Some(id.clone());
+        if let Some(map) = load_session_file(id) {
+            let mut arr = RadrArray::new();
+            for (k,v) in map { arr.set(ArrayKey::Str(k), v); }
+            interpreter.set_global("_SESSION", Value::Array(arr));
+        } else {
+            interpreter.set_global("_SESSION", Value::Array(RadrArray::new()));
         }
-        Err(e) if e == "__RADR_EXIT__" => Ok((
-            interpreter.response_status,
-            interpreter.response_headers,
-            interpreter.output,
-        )),
-        Err(e) => Err(e),
+    } else {
+        interpreter.set_global("_SESSION", Value::Array(RadrArray::new()));
     }
+
+    let mut result = match interpreter.run(&ast) {
+        Ok(output) => (interpreter.response_status, interpreter.response_headers.clone(), output),
+        Err(e) if e == "__RADR_EXIT__" => (interpreter.response_status, interpreter.response_headers.clone(), interpreter.output.clone()),
+        Err(e) => return Err(e),
+    };
+
+    // persist session if started
+    if interpreter.session_started {
+        if interpreter.session_id.is_none() {
+            let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            interpreter.session_id = Some(id);
+        }
+        if let Some(ref id) = interpreter.session_id {
+            if let Ok(Value::Array(arr)) = interpreter.get_var("_SESSION") {
+                let map: HashMap<String, Value> = arr.entries.into_iter().map(|(k,v)| match k { ArrayKey::Str(s)=>(s,v), ArrayKey::Int(i)=>(i.to_string(),v) }).collect();
+                save_session_file(id, &map);
+            }
+            // set cookie if not already present
+            let has_cookie = cookie_get(&cookie_header, "RSHPSESSID").is_some();
+            let has_set = result.1.iter().any(|(k,v)| k.eq_ignore_ascii_case("Set-Cookie") && v.contains("RSHPSESSID="));
+            if !has_cookie && !has_set {
+                result.1.push(("Set-Cookie".to_string(), format!("RSHPSESSID={}; Path=/; HttpOnly; SameSite=Lax", id)));
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn resolve_safe_path(root_dir: &Path, raw_path: &str) -> Option<PathBuf> {
@@ -330,6 +381,171 @@ fn resolve_safe_path(root_dir: &Path, raw_path: &str) -> Option<PathBuf> {
     }
 
     Some(full_path)
+}
+
+fn parse_cookie_header(raw: &str) -> RadrArray {
+    let mut arr = RadrArray::new();
+    if raw.is_empty() { return arr; }
+    for part in raw.split(';') {
+        let part = part.trim();
+        if part.is_empty() { continue; }
+        let (k,v) = match part.split_once('=') { Some((k,v)) => (k.trim(), v.trim()), None => (part, "") };
+        arr.set(ArrayKey::Str(k.to_string()), Value::String(v.to_string()));
+    }
+    arr
+}
+
+fn cookie_get(raw: &str, name: &str) -> Option<String> {
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some((k,v)) = part.split_once('=') && k.trim() == name { return Some(v.trim().to_string()); }
+    }
+    None
+}
+
+fn session_dir() -> PathBuf {
+    std::env::temp_dir().join("rshp_sessions")
+}
+
+fn session_file_path(id: &str) -> PathBuf {
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c=='-' || *c=='_').collect();
+    session_dir().join(format!("{}.json", safe))
+}
+
+fn load_session_file(id: &str) -> Option<HashMap<String, Value>> {
+    let path = session_file_path(id);
+    let data = fs::read_to_string(path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let obj = parsed.as_object()?;
+    let mut map = HashMap::new();
+    for (k,v) in obj {
+        map.insert(k.clone(), json_to_value(v));
+    }
+    Some(map)
+}
+
+fn save_session_file(id: &str, map: &HashMap<String, Value>) {
+    let dir = session_dir();
+    let _ = fs::create_dir_all(&dir);
+    let mut obj = serde_json::Map::new();
+    for (k,v) in map { obj.insert(k.clone(), value_to_json(v)); }
+    let _ = fs::write(session_file_path(id), serde_json::Value::Object(obj).to_string());
+}
+
+fn value_to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::json!(*i),
+        Value::Float(f) => serde_json::json!(*f),
+        Value::String(s) => serde_json::Value::String(s.clone()),
+        Value::Array(a) => {
+            // object-like if any string key
+            let is_map = a.entries.iter().any(|(k,_)| matches!(k, ArrayKey::Str(_)));
+            if is_map {
+                let mut m = serde_json::Map::new();
+                for (k,val) in &a.entries {
+                    let key = match k { ArrayKey::Str(s)=>s.clone(), ArrayKey::Int(i)=>i.to_string() };
+                    m.insert(key, value_to_json(val));
+                }
+                serde_json::Value::Object(m)
+            } else {
+                serde_json::Value::Array(a.entries.iter().map(|(_,v)| value_to_json(v)).collect())
+            }
+        }
+        _ => serde_json::Value::String(v.to_radr_string()),
+    }
+}
+
+fn json_to_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i)=n.as_i64() { Value::Int(i) } else { Value::Float(n.as_f64().unwrap_or(0.0)) }
+        }
+        serde_json::Value::String(s) => Value::String(s.clone()),
+        serde_json::Value::Array(arr) => {
+            let mut a = RadrArray::new();
+            for item in arr { a.push(json_to_value(item)); }
+            Value::Array(a)
+        }
+        serde_json::Value::Object(obj) => {
+            let mut a = RadrArray::new();
+            for (k,val) in obj { a.set(ArrayKey::Str(k.clone()), json_to_value(val)); }
+            Value::Array(a)
+        }
+    }
+}
+
+fn parse_multipart(content_type: &str, body: &[u8]) -> (RadrArray, RadrArray) {
+    let mut post = RadrArray::new();
+    let mut files = RadrArray::new();
+    let boundary = content_type.split(';').find_map(|p| {
+        let p = p.trim();
+        p.strip_prefix("boundary=").map(|b| b.trim_matches('"').to_string())
+    });
+    let Some(boundary) = boundary else { return (post, files); };
+    let marker = format!("--{}", boundary).into_bytes();
+    // split by boundary
+    let mut pos = 0usize;
+    while pos < body.len() {
+        // find marker
+        let Some(mpos) = find_bytes(body, &marker, pos) else { break; };
+        let mut start = mpos + marker.len();
+        if body.get(start) == Some(&b'-') && body.get(start+1) == Some(&b'-') { break; }
+        if body.get(start) == Some(&b'\r') { start += 1; }
+        if body.get(start) == Some(&b'\n') { start += 1; }
+        // find next marker
+        let Some(next) = find_bytes(body, &marker, start) else { break; };
+        let mut end = next;
+        if end >= 2 && body[end-2] == b'\r' && body[end-1] == b'\n' { end -= 2; }
+        else if end >= 1 && body[end-1] == b'\n' { end -= 1; }
+        let part = &body[start..end];
+        // split headers/body
+        let sep = find_bytes(part, b"\r\n\r\n", 0).map(|i| (i,4)).or_else(|| find_bytes(part, b"\n\n", 0).map(|i|(i,2)));
+        if let Some((h_end, sep_len)) = sep {
+            let headers = String::from_utf8_lossy(&part[..h_end]).to_string();
+            let content = &part[h_end+sep_len..];
+            let mut name = String::new();
+            let mut filename: Option<String> = None;
+            let mut part_ct = "text/plain".to_string();
+            for line in headers.lines() {
+                if let Some((k,v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("Content-Disposition") {
+                        for seg in v.split(';') {
+                            let seg = seg.trim();
+                            if let Some(n) = seg.strip_prefix("name=") { name = n.trim_matches('"').to_string(); }
+                            if let Some(f) = seg.strip_prefix("filename=") { filename = Some(f.trim_matches('"').to_string()); }
+                        }
+                    } else if k.trim().eq_ignore_ascii_case("Content-Type") {
+                        part_ct = v.trim().to_string();
+                    }
+                }
+            }
+            if let Some(fname) = filename {
+                // save temp file
+                let tmp = std::env::temp_dir().join(format!("rshp_upload_{}_{}", std::process::id(), fname.replace(['/', '\\'], "_")));
+                let _ = fs::write(&tmp, content);
+                let mut farr = RadrArray::new();
+                farr.set(ArrayKey::Str("name".into()), Value::String(fname));
+                farr.set(ArrayKey::Str("type".into()), Value::String(part_ct));
+                farr.set(ArrayKey::Str("tmp_name".into()), Value::String(tmp.to_string_lossy().into_owned()));
+                farr.set(ArrayKey::Str("error".into()), Value::Int(0));
+                farr.set(ArrayKey::Str("size".into()), Value::Int(content.len() as i64));
+                files.set(ArrayKey::Str(name), Value::Array(farr));
+            } else {
+                post.set(ArrayKey::Str(name), Value::String(String::from_utf8_lossy(content).into_owned()));
+            }
+        }
+        pos = next;
+    }
+    (post, files)
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start >= hay.len() { return None; }
+    hay[start..].windows(needle.len()).position(|w| w == needle).map(|i| i + start)
 }
 
 fn parse_query_string(query: &str) -> RadrArray {
