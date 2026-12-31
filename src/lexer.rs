@@ -65,9 +65,10 @@ pub enum TokenKind {
     SelfType,
     #[allow(dead_code)]
     QuestionMark,
-    ThinArrow,   // ->
-    DoubleColon, // ::
-    Backslash,   // \
+    ThinArrow,    // ->
+    NullsafeArrow, // ?->
+    DoubleColon,  // ::
+    Backslash,    // \
     Interface,
     Implements,
     Trait,
@@ -358,6 +359,10 @@ impl Lexer {
                     }
                 } else if self.match_char(':') {
                     TokenKind::Elvis
+                } else if self.peek() == Some('-') && self.peek_next() == Some('>') {
+                    self.advance(); // '-'
+                    self.advance(); // '>'
+                    TokenKind::NullsafeArrow
                 } else {
                     TokenKind::Ternary
                 }

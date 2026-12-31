@@ -1714,6 +1714,22 @@ impl Parser {
                         member,
                     };
                 }
+            } else if self.match_kind(&TokenKind::NullsafeArrow) {
+                let member =
+                    self.expect_identifier("Diharapkan nama properti atau method setelah '?->'")?;
+                if self.match_kind(&TokenKind::LParen) {
+                    let args = self.parse_call_args()?;
+                    expr = Expr::NullsafeMethodCall {
+                        object: Box::new(expr),
+                        method: member,
+                        args,
+                    };
+                } else {
+                    expr = Expr::NullsafeMemberAccess {
+                        object: Box::new(expr),
+                        member,
+                    };
+                }
             } else {
                 break;
             }

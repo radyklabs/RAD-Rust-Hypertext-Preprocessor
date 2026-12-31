@@ -350,6 +350,15 @@ pub enum Expr {
         method: String,
         args: Vec<Expr>,
     },
+    NullsafeMemberAccess {
+        object: Box<Expr>,
+        member: String,
+    },
+    NullsafeMethodCall {
+        object: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
     StaticAccess {
         class_name: String,
         member: String,

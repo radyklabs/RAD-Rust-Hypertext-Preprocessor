@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+### Added
+
+#### Language (Phase 5A, in progress)
+- Nullsafe operator `?->` for property/method access (short-circuits to `null` when left side is `null`).
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

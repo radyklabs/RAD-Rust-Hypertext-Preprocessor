@@ -1493,58 +1493,12 @@ impl Interpreter {
             }
             Expr::MemberAccess { object, member } => {
                 let obj_val = self.eval_expr(object)?;
-                match obj_val {
-                    Value::Object(obj_rc) => {
-                        // __get magic: properti tak terdefinisi
-                        let (declared, has_get) = {
-                            let b = obj_rc.borrow();
-                            let declared = self
-                                .classes
-                                .get(&b.class_name)
-                                .map(|d| d.properties.iter().any(|p| p.name == *member))
-                                .unwrap_or(false);
-                            let has_get = self
-                                .find_method_in_hierarchy(&b.class_name, "__get")
-                                .is_some();
-                            (declared, has_get)
-                        };
-                        if !declared && has_get {
-                            return self.call_instance_method(
-                                Value::Object(obj_rc),
-                                "__get",
-                                vec![Value::String(member.clone())],
-                            );
-                        }
-                        let borrowed = obj_rc.borrow();
-                        let prop = borrowed
-                            .properties
-                            .get(member)
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        // stdClass (hasil cast `(object)`) tidak terdaftar sebagai class —
-                        // object-nya hidup, jadi baca properti tetap sah; cek visibilitas
-                        // hanya bila deklarasinya memang ada.
-                        if let Some(def) = self.classes.get(&borrowed.class_name)
-                            && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
-                        {
-                            self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
-                        }
-                        Ok(prop)
-                    }
-                    Value::EnumCase(ec) => match member.as_str() {
-                        "name" => Ok(Value::String(ec.case_name.clone())),
-                        "value" => Ok(ec
-                            .backed_value
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or(Value::Null)),
-                        _ => Err(format!(
-                            "[Runtime Error] Properti '{}::${}' tidak ada pada enum",
-                            ec.enum_name, member
-                        )),
-                    },
-                    _ => Err("[Runtime Error] Operator '->' hanya bisa dipakai pada object".to_string()),
-                }
+                self.eval_member_access(obj_val, member)
+            }
+            Expr::NullsafeMemberAccess { object, member } => {
+                let obj_val = self.eval_expr(object)?;
+                if matches!(obj_val, Value::Null) { return Ok(Value::Null); }
+                self.eval_member_access(obj_val, member)
             }
             Expr::MethodCall {
                 object,
@@ -1552,6 +1506,22 @@ impl Interpreter {
                 args,
             } => {
                 let obj_val = self.eval_expr(object)?;
+                let mut eval_args = Vec::with_capacity(args.len());
+                for a in args {
+                    self.push_args(a, &mut eval_args)?;
+                }
+                if let Value::EnumCase(ref ec) = obj_val {
+                    return self.call_enum_instance_method(ec, method, eval_args);
+                }
+                self.call_instance_method(obj_val, method, eval_args)
+            }
+            Expr::NullsafeMethodCall {
+                object,
+                method,
+                args,
+            } => {
+                let obj_val = self.eval_expr(object)?;
+                if matches!(obj_val, Value::Null) { return Ok(Value::Null); }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for a in args {
                     self.push_args(a, &mut eval_args)?;
@@ -4119,6 +4089,61 @@ impl Interpreter {
             }
         }
         name.to_string()
+    }
+
+    fn eval_member_access(&mut self, obj_val: Value, member: &str) -> Result<Value, String> {
+        match obj_val {
+            Value::Object(obj_rc) => {
+                // __get magic: properti tak terdefinisi
+                let (declared, has_get) = {
+                    let b = obj_rc.borrow();
+                    let declared = self
+                        .classes
+                        .get(&b.class_name)
+                        .map(|d| d.properties.iter().any(|p| p.name == *member))
+                        .unwrap_or(false);
+                    let has_get = self
+                        .find_method_in_hierarchy(&b.class_name, "__get")
+                        .is_some();
+                    (declared, has_get)
+                };
+                if !declared && has_get {
+                    return self.call_instance_method(
+                        Value::Object(obj_rc),
+                        "__get",
+                        vec![Value::String(member.to_string())],
+                    );
+                }
+                let borrowed = obj_rc.borrow();
+                let prop = borrowed
+                    .properties
+                    .get(member)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                // stdClass (hasil cast `(object)`) tidak terdaftar sebagai class —
+                // object-nya hidup, jadi baca properti tetap sah; cek visibilitas
+                // hanya bila deklarasinya memang ada.
+                if let Some(def) = self.classes.get(&borrowed.class_name)
+                    && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
+                {
+                    self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
+                }
+                Ok(prop)
+            }
+            Value::EnumCase(ec) => match member {
+                "name" => Ok(Value::String(ec.case_name.clone())),
+                "value" => Ok(ec
+                    .backed_value
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or(Value::Null)),
+                _ => Err(format!(
+                    "[Runtime Error] Properti '{}::${}' tidak ada pada enum",
+                    ec.enum_name, member
+                )),
+            },
+            _ => Err("[Runtime Error] Operator '->' hanya bisa dipakai pada object".to_string()),
+        }
     }
 
     fn resolve_class_keyword(&self, name: &str) -> Result<String, String> {
