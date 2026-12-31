@@ -1,0 +1,91 @@
+<?rshp
+// Phase 3 verification: OOP modifiers, type system, magic methods.
+
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+// --- Visibility ---
+class VisibilityTest {
+    public $pub = "pub";
+    private $priv = "priv";
+    protected $prot = "prot";
+    public function getPriv() { return $this->priv; }
+    public function getProt() { return $this->prot; }
+}
+$vt = new VisibilityTest();
+check("public prop", $vt->pub, "pub");
+check("private via getter", $vt->getPriv(), "priv");
+check("protected via getter", $vt->getProt(), "prot");
+
+// --- abstract class ---
+abstract class AbsClass {
+    abstract public function doAbs();
+    public function normal() { return "normal"; }
+}
+check("abstract normal method", (new class extends AbsClass { public function doAbs() { return "ok"; } })->normal(), "normal");
+
+// --- final class/method ---
+final class FinalClass { public function x() { return "x"; } }
+class BaseFinal {
+    final public function finalMethod() { return "final"; }
+    public function regular() { return "regular"; }
+}
+check("final class method", (new FinalClass())->x(), "x");
+check("base final method", (new BaseFinal())->finalMethod(), "final");
+
+// --- readonly ---
+class ReadonlyTest {
+    public readonly string $ro = "ro";
+}
+$rt = new ReadonlyTest();
+check("readonly prop", $rt->ro, "ro");
+
+// --- Type hints ---
+function typed(int $a, string $b): string {
+    return $a . $b;
+}
+check("typed function", typed(42, "x"), "42x");
+
+class TypedClass {
+    public int $num = 7;
+    public function getNum(): int { return $this->num; }
+}
+$tc = new TypedClass();
+check("typed prop", $tc->num, 7);
+check("typed return", $tc->getNum(), 7);
+
+// --- Nullable ---
+function nullable(?string $s): ?string {
+    return $s;
+}
+check("nullable string", nullable("hi"), "hi");
+check("nullable null", nullable(null), null);
+
+// --- Union ---
+function union(int|string $v): string {
+    return is_int($v) ? "int" : "string";
+}
+check("union int", union(5), "int");
+check("union string", union("a"), "string");
+
+// --- instanceof with inheritance ---
+interface IMarker {}
+class Impl implements IMarker {}
+class ChildImpl extends Impl {}
+check("instanceof interface", new Impl() instanceof IMarker, true);
+check("instanceof child", new ChildImpl() instanceof Impl, true);
+check("instanceof grandchild interface", new ChildImpl() instanceof IMarker, true);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

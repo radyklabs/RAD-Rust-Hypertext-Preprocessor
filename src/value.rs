@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use crate::ast::{Expr, Param, Stmt};
+use crate::ast::{Expr, Param, Stmt, TypeHint};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +107,7 @@ pub enum Value {
     UserFunction {
         params: Vec<Param>,
         body: Vec<Stmt>,
+        return_type: Option<TypeHint>,
     },
     Closure {
         params: Vec<Param>,

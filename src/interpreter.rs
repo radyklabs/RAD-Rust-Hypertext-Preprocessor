@@ -1,6 +1,6 @@
 use crate::ast::{
     BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, Param,
-    PropertyDecl, Stmt, UnaryOp,
+    PropertyDecl, Stmt, TypeHint, UnaryOp, Visibility,
 };
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use digest::Digest;
 
 enum ControlFlow {
     None,
@@ -23,10 +24,14 @@ enum ControlFlow {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 struct ClassDef {
     _name: String,
     parent: Option<String>,
     interfaces: Vec<String>,
+    is_abstract: bool,
+    is_final: bool,
+    is_readonly: bool,
     properties: Vec<PropertyDecl>,
     methods: HashMap<String, MethodDecl>,
 }
@@ -71,6 +76,10 @@ pub struct Interpreter {
     pub response_status: u16,
     pub response_headers: Vec<(String, String)>,
     pub output: String,
+    /// Session data keyed by session id -> var map (ponytail: in-memory only; upgrade to file/db store).
+    pub session_data: HashMap<String, HashMap<String, Value>>,
+    pub session_id: Option<String>,
+    pub session_started: bool,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -78,10 +87,338 @@ fn plain_params(names: &[&str]) -> Vec<Param> {
         .iter()
         .map(|n| Param {
             name: n.to_string(),
+            type_hint: None,
             default: None,
             variadic: false,
+            is_by_ref: false,
         })
         .collect()
+}
+
+/// sprintf width: digits before `.` (ignoring flags).
+fn spec_width(spec: &str) -> usize {
+    spec.split('.')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(['-', '+', ' ', '#'])
+        .trim_start_matches('0')
+        .parse::<usize>()
+        .unwrap_or(0)
+}
+
+/// sprintf precision: digits after `.`.
+fn spec_precision(spec: &str) -> Option<usize> {
+    spec.split_once('.').and_then(|(_, p)| p.parse::<usize>().ok())
+}
+
+/// PHP `urlencode()` byte rules: A-Za-z0-9-_. literal, space -> `+`, else %XX.
+fn url_encode_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// PHP `urldecode()`: `+` -> space, %XX -> byte (lossy UTF-8 at the end).
+fn url_decode_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &s[i + 1..i + 3];
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn base64_encode_bytes(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(T[((b0 >> 2) & 0x3f) as usize] as char);
+        out.push(T[(((b0 << 4) | (b1 >> 4)) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(((b1 << 2) | (b2 >> 6)) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(b2 & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode_bytes(s: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b { b'A'..=b'Z' => Some(b-b'A'), b'a'..=b'z' => Some(b-b'a'+26), b'0'..=b'9' => Some(b-b'0'+52), b'+'=>Some(62), b'/'=>Some(63), _=>None }
+    }
+    let clean: Vec<u8> = s.bytes().filter(|b| !b" \n\r\t".contains(b)).collect();
+    let mut out = Vec::with_capacity(clean.len()*3/4);
+    let mut i=0;
+    while i < clean.len() {
+        if clean[i] == b'=' { break; }
+        let a = val(clean[i])?;
+        let b = val(*clean.get(i+1).unwrap_or(&b'='))?;
+        out.push((a<<2) | (b>>4));
+        let c = *clean.get(i+2).unwrap_or(&b'=');
+        if c == b'=' { break; }
+        let cv = val(c)?;
+        out.push(((b&0x0f)<<4) | (cv>>2));
+        let d = *clean.get(i+3).unwrap_or(&b'=');
+        if d == b'=' { break; }
+        let dv = val(d)?;
+        out.push(((cv&0x03)<<6) | dv);
+        i += 4;
+    }
+    Some(out)
+}
+
+fn php_date_format(fmt: &str, ts: i64, utc: bool) -> String {
+    // ponytail: minimal PHP date tokens (Y m d H i s U l D M F y n j G g A a). Local=UTC offset 0 unless system tz; uses UTC math + local offset best-effort.
+    let (sec, min, hour, day, month, year, wday) = unix_to_parts(ts, utc);
+    let mut out = String::new();
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        let rep = match c {
+            'Y' => format!("{:04}", year),
+            'y' => format!("{:02}", (year % 100).abs()),
+            'm' => format!("{:02}", month),
+            'n' => format!("{}", month),
+            'd' => format!("{:02}", day),
+            'j' => format!("{}", day),
+            'H' => format!("{:02}", hour),
+            'G' => format!("{}", hour),
+            'i' => format!("{:02}", min),
+            's' => format!("{:02}", sec),
+            'U' => format!("{}", ts),
+            'g' => { let h = hour % 12; format!("{}", if h == 0 { 12 } else { h }) }
+            'h' => { let h = hour % 12; format!("{:02}", if h == 0 { 12 } else { h }) }
+            'A' => (if hour < 12 { "AM" } else { "PM" }).to_string(),
+            'a' => (if hour < 12 { "am" } else { "pm" }).to_string(),
+            'l' => ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"][wday as usize % 7].to_string(),
+            'D' => ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][wday as usize % 7].to_string(),
+            'M' => ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][(month as usize).saturating_sub(1)%12].to_string(),
+            'F' => ["January","February","March","April","May","June","July","August","September","October","November","December"][(month as usize).saturating_sub(1)%12].to_string(),
+            '\\' => { if let Some(n)=chars.next(){ out.push(n); continue; } else { "".to_string() } }
+            _ => c.to_string(),
+        };
+        out.push_str(&rep);
+    }
+    out
+}
+
+fn unix_to_parts(ts: i64, utc: bool) -> (i64,i64,i64,i64,i64,i64,i64) {
+    // Civil-from-days (Howard Hinnant). Local mode: apply system UTC offset.
+    let t = ts;
+    if !utc {
+        // ponytail: local == UTC in this runtime; upgrade with chrono/time crate when tz needed.
+        let _ = utc;
+    }
+    let days = t.div_euclid(86400);
+    let sod = t.rem_euclid(86400);
+    let hour = sod / 3600;
+    let min = (sod % 3600) / 60;
+    let sec = sod % 60;
+    // civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365*yoe + yoe/4 - yoe/100);
+    let mp = (5*doy + 2)/153;
+    let d = (doy - (153*mp+2)/5 + 1) as i64;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as i64;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let wday = (days + 4).rem_euclid(7); // 1970-01-01 was Thu
+    (sec,min,hour,d,m,year,wday)
+}
+
+fn php_mktime(h:i64,mi:i64,s:i64,mo:i64,d:i64,y:i64) -> i64 {
+    // Howard Hinnant civil_to_days
+    let mut y2 = y + (mo - 1).div_euclid(12);
+    let m2 = (mo - 1).rem_euclid(12) + 1;
+    y2 -= if m2 <= 2 { 1 } else { 0 };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = (y2 - era * 400) as u64;
+    let m2u = m2 as u64;
+    let doy = (153 * (if m2u > 2 { m2u - 3 } else { m2u + 9 }) + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe/4 - yoe/100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    days * 86400 + h*3600 + mi*60 + s
+}
+
+fn php_strtotime(s: &str, base: i64) -> Option<i64> {
+    let t = s.trim().to_lowercase();
+    if t == "now" { return Some(base); }
+    if let Ok(n) = t.parse::<i64>() { return Some(n); }
+    // relative: "+N unit" / "-N unit"
+    let mut parts = t.split_whitespace();
+    let first = parts.next()?;
+    if let Some(sign) = first.chars().next() && matches!(sign, '+' | '-') {
+        let num: i64 = first.parse().ok()?;
+        let unit = parts.next().unwrap_or("seconds");
+        let secs = match unit.trim_end_matches('s') {
+            "second" => 1, "minute" => 60, "hour" => 3600, "day" => 86400, "week" => 604800,
+            "month" => 2_592_000, "year" => 31_536_000, _ => return None,
+        };
+        return Some(base + num * secs);
+    }
+    // absolute: YYYY-MM-DD or YYYY-MM-DD HH:MM:SS
+    let (date_part, time_part) = t.split_once([' ', 'T']).unwrap_or((t.as_str(), ""));
+    let d: Vec<&str> = date_part.split('-').collect();
+    if d.len()==3 {
+        let y=d[0].parse().ok()?; let mo=d[1].parse().ok()?; let da=d[2].parse().ok()?;
+        let (hh,mm,ss) = if time_part.is_empty() { (0,0,0) } else {
+            let tp: Vec<&str> = time_part.split(':').collect();
+            (tp.first().and_then(|x| x.parse().ok()).unwrap_or(0), tp.get(1).and_then(|x| x.parse().ok()).unwrap_or(0), tp.get(2).and_then(|x| x.parse().ok()).unwrap_or(0))
+        };
+        return Some(php_mktime(hh,mm,ss,mo,da,y));
+    }
+    None
+}
+
+fn glob_match(pat:&str, name:&str) -> bool {
+    // simple * and ? matcher
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let p: Vec<char>=pat.chars().collect();
+    let n: Vec<char>=name.chars().collect();
+    let (mut star_p, mut star_n) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi]=='?' || p[pi]==n[ni]) { pi+=1; ni+=1; }
+        else if pi < p.len() && p[pi]=='*' { star_p=Some(pi); star_n=ni; pi+=1; }
+        else if let Some(sp)=star_p { pi=sp+1; star_n+=1; ni=star_n; }
+        else { return false; }
+    }
+    while pi < p.len() && p[pi]=='*' { pi+=1; }
+    pi==p.len()
+}
+
+fn version_cmp(a: &str, b: &str) -> i32 {
+    fn parts(s:&str)->Vec<i64>{ s.split(|c:char| !c.is_ascii_alphanumeric()).filter(|p|!p.is_empty()).map(|p| p.parse::<i64>().unwrap_or_else(|_| {
+        match p.to_lowercase().as_str() { "dev"=> -4, "alpha"=> -3, "beta"=> -2, "rc"=> -1, "pl"|"patch"=> 1, _=> 0 }
+    })).collect() }
+    let pa=parts(a); let pb=parts(b);
+    let n=pa.len().max(pb.len());
+    for i in 0..n { let xa=pa.get(i).copied().unwrap_or(0); let xb=pb.get(i).copied().unwrap_or(0); if xa<xb {return -1;} else if xa>xb {return 1;} }
+    0
+}
+
+fn php_var_dump(v: &Value, indent: usize) -> String {
+    let pad = "  ".repeat(indent);
+    match v {
+        Value::Null => format!("{pad}NULL\n"),
+        Value::Bool(b) => format!("{pad}bool({})\n", if *b {"true"} else {"false"}),
+        Value::Int(i) => format!("{pad}int({})\n", i),
+        Value::Float(f) => format!("{pad}float({})\n", f),
+        Value::String(s) => format!("{pad}string({}) \"{}\"\n", s.len(), s),
+        Value::Array(a) => {
+            let mut o = format!("{pad}array({}) {{\n", a.entries.len());
+            for (k,val) in &a.entries {
+                let ks = match k { ArrayKey::Int(i)=>i.to_string(), ArrayKey::Str(s)=>format!("\"{}\"", s) };
+                o.push_str(&format!("{pad}  [{}]=>\n{}", ks, php_var_dump(val, indent+1)));
+            }
+            o.push_str(&format!("{pad}}}\n"));
+            o
+        }
+        Value::Object(obj) => {
+            let b = obj.borrow();
+            let mut o = format!("{pad}object({})#1 ({}) {{\n", b.class_name, b.properties.len());
+            for (k,val) in &b.properties { o.push_str(&format!("{pad}  [\"{}\"]=>\n{}", k, php_var_dump(val, indent+1))); }
+            o.push_str(&format!("{pad}}}\n")); o
+        }
+        _ => format!("{pad}{}\n", v.to_radr_string()),
+    }
+}
+fn php_print_r(v:&Value, indent:usize)->String {
+    let pad="    ".repeat(indent);
+    match v {
+        Value::Array(a) => {
+            let mut o=format!("Array\n{pad}(\n");
+            for (k,val) in &a.entries { let ks=match k{ArrayKey::Int(i)=>i.to_string(),ArrayKey::Str(s)=>s.clone()}; let vs=match val{Value::Array(_)=>php_print_r(val,indent+1), other=>other.to_radr_string()}; o.push_str(&format!("{pad}    [{}] => {}\n", ks, vs)); }
+            o.push_str(&format!("{pad})\n")); o
+        }
+        other => other.to_radr_string(),
+    }
+}
+fn php_var_export(v:&Value, indent:usize)->String {
+    let pad="  ".repeat(indent);
+    match v {
+        Value::Null=>"NULL".to_string(),
+        Value::Bool(b)=>if *b {"true".to_string()} else {"false".to_string()},
+        Value::Int(i)=>i.to_string(),
+        Value::Float(f)=>{ if f.fract()==0.0 { format!("{:.1}", f) } else { f.to_string() } },
+        Value::String(s)=>format!("'{}'", s.replace('\\',"\\\\").replace('\'',"\\'")),
+        Value::Array(a)=>{
+            let mut o="array (\n".to_string();
+            for (k,val) in &a.entries { let ks=match k{ArrayKey::Int(i)=>i.to_string(),ArrayKey::Str(s)=>format!("'{}'", s.replace('\\',"\\\\").replace('\'',"\\'"))}; o.push_str(&format!("{pad}  {} => {},\n", ks, php_var_export(val, indent+1))); }
+            o.push_str(&format!("{pad})")); o
+        }
+        _=>v.to_radr_string(),
+    }
+}
+
+impl Interpreter {
+    fn php_regex(pat: &str) -> Result<regex::Regex, String> {
+        // ponytail: strip PCRE delimiters /.../flags; supports i,m,s flags only.
+        let bytes = pat.as_bytes();
+        if bytes.len() >= 2 {
+            let delim = bytes[0] as char;
+            let is_delim = !delim.is_alphanumeric() && delim != '\\';
+            if is_delim && let Some(last) = pat.rfind(delim) && last > 0 {
+                let body = &pat[1..last];
+                let flags = &pat[last+1..];
+                let mut prefix = String::new();
+                if flags.contains('i') { prefix.push_str("(?i)"); }
+                if flags.contains('m') { prefix.push_str("(?m)"); }
+                if flags.contains('s') { prefix.push_str("(?s)"); }
+                let final_pat = format!("{}{}", prefix, body);
+                return regex::Regex::new(&final_pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e));
+            }
+        }
+        regex::Regex::new(pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e))
+    }
+
+    fn rand_u64() -> u64 {
+        // ponytail: xorshift seeded from time+pid; not crypto-grade (random_int shares it)
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static mut STATE: u64 = 0;
+        unsafe {
+            if STATE == 0 {
+                let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                STATE = t.as_nanos() as u64 ^ ((std::process::id() as u64) << 32) ^ 0x9e3779b97f4a7c15;
+                if STATE == 0 { STATE = 1; }
+            }
+            STATE ^= STATE << 13;
+            STATE ^= STATE >> 7;
+            STATE ^= STATE << 17;
+            STATE
+        }
+    }
 }
 
 impl Interpreter {
@@ -105,7 +442,19 @@ impl Interpreter {
             response_status: 200,
             response_headers: Vec::new(),
             output: String::new(),
+            session_data: HashMap::new(),
+            session_id: None,
+            session_started: false,
         };
+        // Predefined constants (values from php-src)
+        interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
+        interp.global_constants.insert("STR_PAD_RIGHT".to_string(), Value::Int(1));
+        interp.global_constants.insert("STR_PAD_BOTH".to_string(), Value::Int(2));
+        interp.global_constants.insert("FILE_APPEND".to_string(), Value::Int(8));
+        interp.global_constants.insert("PATHINFO_DIRNAME".to_string(), Value::Int(1));
+        interp.global_constants.insert("PATHINFO_BASENAME".to_string(), Value::Int(2));
+        interp.global_constants.insert("PATHINFO_EXTENSION".to_string(), Value::Int(4));
+        interp.global_constants.insert("PATHINFO_FILENAME".to_string(), Value::Int(8));
         interp.register_builtin_exceptions();
         interp
     }
@@ -116,7 +465,13 @@ impl Interpreter {
             "__construct".to_string(),
             MethodDecl {
                 name: "__construct".to_string(),
+                visibility: Visibility::Public,
                 is_static: false,
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                type_hint: None,
+                return_type: None,
                 params: plain_params(&["message", "code"]),
                 body: vec![
                     Stmt::ExprEval(Expr::Assign {
@@ -140,7 +495,13 @@ impl Interpreter {
             "getMessage".to_string(),
             MethodDecl {
                 name: "getMessage".to_string(),
+                visibility: Visibility::Public,
                 is_static: false,
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                type_hint: None,
+                return_type: None,
                 params: Vec::new(),
                 body: vec![Stmt::Return(Some(Expr::MemberAccess {
                     object: Box::new(Expr::Variable("this".to_string())),
@@ -152,7 +513,13 @@ impl Interpreter {
             "getCode".to_string(),
             MethodDecl {
                 name: "getCode".to_string(),
+                visibility: Visibility::Public,
                 is_static: false,
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                type_hint: None,
+                return_type: None,
                 params: Vec::new(),
                 body: vec![Stmt::Return(Some(Expr::MemberAccess {
                     object: Box::new(Expr::Variable("this".to_string())),
@@ -167,15 +534,24 @@ impl Interpreter {
                 _name: "Exception".to_string(),
                 parent: None,
                 interfaces: Vec::new(),
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
                 properties: vec![
                     PropertyDecl {
                         name: "message".to_string(),
+                        visibility: Visibility::Public,
                         is_static: false,
+                        is_readonly: false,
+                        type_hint: None,
                         default: Some(Expr::Literal(Literal::String(String::new()))),
                     },
                     PropertyDecl {
                         name: "code".to_string(),
+                        visibility: Visibility::Public,
                         is_static: false,
+                        is_readonly: false,
+                        type_hint: None,
                         default: Some(Expr::Literal(Literal::Int(0))),
                     },
                 ],
@@ -189,6 +565,9 @@ impl Interpreter {
                 ClassDef {
                     _name: sub.to_string(),
                     parent: Some("Exception".to_string()),
+                    is_abstract: false,
+                    is_final: false,
+                    is_readonly: false,
                     interfaces: Vec::new(),
                     properties: Vec::new(),
                     methods: HashMap::new(),
@@ -507,12 +886,13 @@ impl Interpreter {
                 }
                 Ok(ControlFlow::None)
             }
-            Stmt::Function { name, params, body } => {
+            Stmt::Function { name, params, body, return_type } => {
                 self.functions.insert(
                     name.clone(),
                     Value::UserFunction {
                         params: params.clone(),
                         body: body.clone(),
+                        return_type: return_type.clone(),
                     },
                 );
                 Ok(ControlFlow::None)
@@ -559,6 +939,9 @@ impl Interpreter {
                 parent,
                 interfaces,
                 traits,
+                is_abstract,
+                is_final,
+                is_readonly,
                 properties,
                 constants,
                 methods,
@@ -577,6 +960,25 @@ impl Interpreter {
                 }
 
                 merged_props.extend(properties.clone());
+                // final method override check (borrow methods before moving into map)
+                #[allow(clippy::collapsible_if)]
+                if let Some(parent_name) = &parent {
+                    if let Some(pdef) = self.classes.get(parent_name) {
+                        for m in methods.iter() {
+                            if m.is_final {
+                                continue;
+                            }
+                            if let Some(pm) = pdef.methods.get(&m.name) {
+                                if pm.is_final {
+                                    return Err(format!(
+                                        "[Fatal Error] Tidak dapat override method final '{}::{}()'",
+                                        parent_name, m.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 for m in methods {
                     method_map.insert(m.name.clone(), m.clone());
                 }
@@ -604,12 +1006,27 @@ impl Interpreter {
                         _name: name.clone(),
                         parent: parent.clone(),
                         interfaces: interfaces.clone(),
+                        is_abstract: *is_abstract,
+                        is_final: *is_final,
+                        is_readonly: *is_readonly,
                         properties: merged_props,
                         methods: method_map,
                     },
                 );
 
                 self.validate_interfaces(name, interfaces)?;
+                // final class tidak boleh diturunkan
+                #[allow(clippy::collapsible_if)]
+                if let Some(parent_name) = &parent {
+                    if let Some(pdef) = self.classes.get(parent_name) {
+                        if pdef.is_final {
+                            return Err(format!(
+                                "[Fatal Error] Class '{}' tidak dapat diturunkan dari class final '{}'",
+                                name, parent_name
+                            ));
+                        }
+                    }
+                }
                 Ok(ControlFlow::None)
             }
             Stmt::EnumDecl {
@@ -659,7 +1076,7 @@ impl Interpreter {
                 }
 
                 let mut method_map = HashMap::new();
-                for m in methods {
+                for m in methods.iter() {
                     method_map.insert(m.name.clone(), m.clone());
                 }
 
@@ -901,15 +1318,86 @@ impl Interpreter {
                 }
                 self.instantiate_class(class_name, eval_args)
             }
+            Expr::AnonymousClass { parent, interfaces, properties, methods } => {
+                let mut props = HashMap::new();
+                for prop in properties.iter() {
+                    if !prop.is_static {
+                        let val = match &prop.default {
+                            Some(expr) => self.eval_expr(expr)?,
+                            None => Value::Null,
+                        };
+                        props.insert(prop.name.clone(), val);
+                    }
+                }
+                let mut method_map = HashMap::new();
+                for m in methods {
+                    method_map.insert(m.name.clone(), m.clone());
+                }
+                self.classes.insert(
+                    "__anon__".to_string(),
+                    ClassDef {
+                        _name: "__anon__".to_string(),
+                        parent: parent.clone(),
+                        interfaces: interfaces.clone(),
+                        is_abstract: false,
+                        is_final: false,
+                        is_readonly: false,
+                        properties: properties.clone(),
+                        methods: method_map,
+                    },
+                );
+                let obj_rc = Rc::new(RefCell::new(RadrObject {
+                    class_name: "__anon__".to_string(),
+                    properties: props,
+                }));
+                let obj_val = Value::Object(obj_rc);
+
+                #[allow(clippy::collapsible_if)]
+                if let Some(parent_name) = parent {
+                    if let Some(pdef) = self.classes.get(parent_name.as_str()) {
+                        if pdef.is_final {
+                            return Err(format!(
+                                "[Fatal Error] Class anonim tidak dapat diturunkan dari class final '{}'",
+                                parent_name
+                            ));
+                        }
+                    }
+                }
+
+                if self.find_method_in_hierarchy("__anon__", "__construct").is_some() {
+                    self.call_instance_method(obj_val.clone(), "__construct", Vec::new())?;
+                }
+
+                Ok(obj_val)
+            }
             Expr::MemberAccess { object, member } => {
                 let obj_val = self.eval_expr(object)?;
                 match obj_val {
-                    Value::Object(obj_rc) => Ok(obj_rc
-                        .borrow()
-                        .properties
-                        .get(member)
-                        .cloned()
-                        .unwrap_or(Value::Null)),
+                    Value::Object(obj_rc) => {
+                        let borrowed = obj_rc.borrow();
+                        let prop = borrowed
+                            .properties
+                            .get(member)
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        let def = self
+                            .classes
+                            .get(&borrowed.class_name)
+                            .ok_or_else(|| {
+                                format!(
+                                    "[Runtime Error] Class '{}' tidak ditemukan",
+                                    borrowed.class_name
+                                )
+                            })?;
+                        if let Some(pdecl) = def
+                            .properties
+                            .iter()
+                            .find(|p| p.name == *member)
+                        {
+                            self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
+                        }
+                        Ok(prop)
+                    }
                     Value::EnumCase(ec) => match member.as_str() {
                         "name" => Ok(Value::String(ec.case_name.clone())),
                         "value" => Ok(ec
@@ -1320,7 +1808,29 @@ impl Interpreter {
             self.push_args(arg_expr, &mut args)?;
         }
 
-        if let Some(res) = self.call_builtin(callee, &args)? {
+        if let Some(res) = self.call_builtin(callee, &mut args)? {
+            // by-ref write-back: parse_str($str, $arr) writes the result array
+            if callee == "parse_str"
+                && let Some(Expr::Variable(vname)) = arg_exprs.get(1)
+            {
+                self.set_var(vname, res.clone());
+            }
+            // by-ref write-back: mutating array builtins write args[0] back
+            else if matches!(
+                callee,
+                "array_push" | "array_pop" | "array_shift" | "array_unshift"
+                    | "sort" | "rsort" | "asort" | "ksort" | "usort"
+                    | "array_splice"
+            ) && let Some(Expr::Variable(vname)) = arg_exprs.first()
+            {
+                self.set_var(vname, args[0].clone());
+            }
+            // by-ref write-back: preg_match / preg_match_all matches arg
+            if matches!(callee, "preg_match" | "preg_match_all")
+                && let Some(Expr::Variable(vname)) = arg_exprs.get(2)
+            {
+                self.set_var(vname, args[2].clone());
+            }
             return Ok(res);
         }
 
@@ -1354,7 +1864,7 @@ impl Interpreter {
         p.to_path_buf()
     }
 
-    fn invoke_callable(&mut self, callable: Value, args: Vec<Value>) -> Result<Value, String> {
+    fn invoke_callable(&mut self, callable: Value, mut args: Vec<Value>) -> Result<Value, String> {
         match callable {
             Value::ArrowFn { .. } | Value::UserFunction { .. } | Value::Closure { .. } => {
                 self.call_user_callable(callable, args)
@@ -1364,7 +1874,7 @@ impl Interpreter {
                     self.call_static_method(cls, method, args)
                 } else if let Some(func_val) = self.functions.get(&target).cloned() {
                     self.call_user_callable(func_val, args)
-                } else if let Some(res) = self.call_builtin(&target, &args)? {
+                } else if let Some(res) = self.call_builtin(&target, &mut args)? {
                     Ok(res)
                 } else {
                     Err(format!(
@@ -1396,7 +1906,7 @@ impl Interpreter {
         }
     }
 
-    fn call_builtin(&mut self, name: &str, args: &[Value]) -> Result<Option<Value>, String> {
+    fn call_builtin(&mut self, name: &str, args: &mut [Value]) -> Result<Option<Value>, String> {
         match name {
             "define" => {
                 let const_name = args
@@ -1830,6 +2340,1173 @@ impl Interpreter {
                 Ok(Some(Value::String(out)))
             }
 
+            // --- Phase 2: String replace/clean ---
+            "str_replace" => {
+                if args.len() < 3 {
+                    return Err("[Runtime Error] str_replace() butuh 3 argumen ($search, $replace, $subject)".to_string());
+                }
+                let search = args[0].to_radr_string();
+                let replace = args[1].to_radr_string();
+                let subject = args[2].to_radr_string();
+                if search.is_empty() {
+                    return Ok(Some(Value::String(subject)));
+                }
+                Ok(Some(Value::String(subject.replace(&search, &replace))))
+            }
+            "str_ireplace" => {
+                if args.len() < 3 {
+                    return Err("[Runtime Error] str_ireplace() butuh 3 argumen ($search, $replace, $subject)".to_string());
+                }
+                let search = args[0].to_radr_string().to_lowercase();
+                let replace = args[1].to_radr_string();
+                let subject = args[2].to_radr_string();
+                if search.is_empty() {
+                    return Ok(Some(Value::String(subject)));
+                }
+                // ponytail: assumes lowercasing keeps byte length (true for ASCII); multi-byte
+                // case-folding mismatches possible — upgrade to char-window search if needed.
+                let lower = subject.to_lowercase();
+                let mut out = String::new();
+                let mut i = 0;
+                while i < lower.len() {
+                    if lower[i..].starts_with(&search) {
+                        out.push_str(&replace);
+                        i += search.len();
+                    } else {
+                        let ch = lower[i..].chars().next().unwrap_or('\0');
+                        // splice from original subject to preserve its casing
+                        let orig_ch = subject[i..].chars().next().unwrap_or(ch);
+                        out.push(orig_ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "ltrim" => {
+                let s = args.first().ok_or("[Runtime Error] ltrim() butuh 1 argumen")?.to_radr_string();
+                let mask = args.get(1).map(|v| v.to_radr_string());
+                let out: String = match mask {
+                    Some(m) => s.trim_start_matches(|c: char| m.contains(c)).to_string(),
+                    None => s.trim_start_matches(|c: char| c.is_whitespace() || c == '\0').to_string(),
+                };
+                Ok(Some(Value::String(out)))
+            }
+            "rtrim" => {
+                let s = args.first().ok_or("[Runtime Error] rtrim() butuh 1 argumen")?.to_radr_string();
+                let mask = args.get(1).map(|v| v.to_radr_string());
+                let out: String = match mask {
+                    Some(m) => s.trim_end_matches(|c: char| m.contains(c)).to_string(),
+                    None => s.trim_end_matches(|c: char| c.is_whitespace() || c == '\0').to_string(),
+                };
+                Ok(Some(Value::String(out)))
+            }
+            "str_pad" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] str_pad() butuh 2 argumen ($string, $length)".to_string());
+                }
+                let s = args[0].to_radr_string();
+                let len = args[1].to_radr_string().parse::<i64>().unwrap_or(0);
+                let pad = args.get(2).map(|v| v.to_radr_string()).unwrap_or_else(|| " ".to_string());
+                let kind = args.get(3).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1);
+                let cur = s.chars().count() as i64;
+                if len <= cur {
+                    return Ok(Some(Value::String(s)));
+                }
+                if pad.is_empty() {
+                    return Err("[Runtime Error] str_pad(): pad_string tidak boleh kosong".to_string());
+                }
+                let need = (len - cur) as usize;
+                let cycle = |total: usize| -> String { pad.chars().cycle().take(total).collect() };
+                let out = match kind {
+                    0 => cycle(need) + &s,               // STR_PAD_LEFT
+                    2 => {                               // STR_PAD_BOTH, extra on right
+                        let left = need / 2;
+                        cycle(left) + &s + &cycle(need - left)
+                    }
+                    _ => s + &cycle(need),               // STR_PAD_RIGHT
+                };
+                Ok(Some(Value::String(out)))
+            }
+            "str_repeat" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] str_repeat() butuh 2 argumen ($string, $times)".to_string());
+                }
+                let s = args[0].to_radr_string();
+                let n = args[1].to_radr_string().parse::<i64>().unwrap_or(0);
+                if n < 0 {
+                    return Err("[Runtime Error] str_repeat(): times tidak boleh negatif".to_string());
+                }
+                Ok(Some(Value::String(s.repeat(n as usize))))
+            }
+            "nl2br" => {
+                let s = args.first().ok_or("[Runtime Error] nl2br() butuh 1 argumen")?.to_radr_string();
+                // single pass so CRLF is not double-converted
+                let mut out = String::with_capacity(s.len());
+                let mut it = s.chars().peekable();
+                while let Some(c) = it.next() {
+                    if c == '\r' && it.peek() == Some(&'\n') {
+                        out.push_str("<br />\r\n");
+                        it.next();
+                    } else if c == '\n' {
+                        out.push_str("<br />\n");
+                    } else {
+                        out.push(c);
+                    }
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "htmlspecialchars_decode" => {
+                let s = args.first().ok_or("[Runtime Error] htmlspecialchars_decode() butuh 1 argumen")?.to_radr_string();
+                // single pass so "&amp;lt;" decodes to "&lt;" (matches PHP)
+                let entities = [("&quot;", "\""), ("&#039;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")];
+                let mut out = String::new();
+                let mut i = 0;
+                while i < s.len() {
+                    let rest = &s[i..];
+                    let mut matched = false;
+                    for (ent, dec) in entities {
+                        if rest.starts_with(ent) {
+                            out.push_str(dec);
+                            i += ent.len();
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        let ch = rest.chars().next().unwrap_or('\0');
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                Ok(Some(Value::String(out)))
+            }
+
+            // --- Phase 2: String format ---
+            "sprintf" => {
+                let fmt = args.first().ok_or("[Runtime Error] sprintf() butuh minimal 1 argumen (format)")?.to_radr_string();
+                let mut out = String::new();
+                let mut arg_idx = 1;
+                let mut chars = fmt.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c != '%' {
+                        out.push(c);
+                        continue;
+                    }
+                    if chars.peek() == Some(&'%') {
+                        chars.next();
+                        out.push('%');
+                        continue;
+                    }
+                    // flags/width/precision
+                    let mut spec = String::new();
+                    while let Some(&sc) = chars.peek() {
+                        if sc.is_ascii_digit() || sc == '.' || sc == '-' || sc == '+' || sc == ' ' || sc == '#' || sc == '0' {
+                            spec.push(sc);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let conv = chars.next().unwrap_or('s');
+                    let a = args.get(arg_idx);
+                    arg_idx += 1;
+                    let rendered = match conv {
+                        'd' | 'u' => {
+                            let n = a.map(|v| v.to_radr_string().parse::<i64>().unwrap_or(0)).unwrap_or(0);
+                            let w = spec_width(&spec);
+                            if spec.split('.').next().unwrap_or("").contains('0') {
+                                format!("{:0width$}", n, width = w)
+                            } else {
+                                format!("{:width$}", n, width = w)
+                            }
+                        }
+                        'f' | 'F' => {
+                            let n = a.map(|v| v.to_radr_string().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+                            let prec = spec_precision(&spec);
+                            match prec {
+                                Some(p) => format!("{:.*}", p, n),
+                                None => format!("{:.6}", n),
+                            }
+                        }
+                        'x' | 'X' | 'o' | 'b' => {
+                            let n = a.map(|v| v.to_radr_string().parse::<i64>().unwrap_or(0)).unwrap_or(0).unsigned_abs();
+                            let s = match conv {
+                                'x' => format!("{:x}", n),
+                                'X' => format!("{:X}", n),
+                                'o' => format!("{:o}", n),
+                                _ => format!("{:b}", n),
+                            };
+                            format!("{:>width$}", s, width = spec_width(&spec))
+                        }
+                        'c' => {
+                            let n = a.map(|v| v.to_radr_string().parse::<u32>().unwrap_or(0)).unwrap_or(0);
+                            char::from_u32(n).map(|c| c.to_string()).unwrap_or_default()
+                        }
+                        _ => {
+                            // %s and unknown conversions: stringify, honor width
+                            let s = a.map(|v| v.to_radr_string()).unwrap_or_default();
+                            let w = spec_width(&spec);
+                            if spec.starts_with('-') {
+                                format!("{:<width$}", s, width = w)
+                            } else {
+                                format!("{:>width$}", s, width = w)
+                            }
+                        }
+                    };
+                    out.push_str(&rendered);
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "printf" => {
+                // validates format presence; rendering done by sprintf
+                let _fmt = args.first().ok_or("[Runtime Error] printf() butuh minimal 1 argumen (format)")?.to_radr_string();
+                let rendered = self.call_builtin("sprintf", &mut args.to_vec())?.unwrap_or(Value::Null);
+                let s = rendered.to_radr_string();
+                self.output.push_str(&s);
+                Ok(Some(Value::Int(s.chars().count() as i64)))
+            }
+            "number_format" => {
+                let num = args.first().ok_or("[Runtime Error] number_format() butuh 1 argumen")?
+                    .to_radr_string().parse::<f64>().unwrap_or(0.0);
+                let decimals = args.get(1).and_then(|v| v.to_radr_string().parse::<usize>().ok()).unwrap_or(0);
+                let dec_point = args.get(2).map(|v| v.to_radr_string()).unwrap_or_else(|| ".".to_string());
+                let thousands = args.get(3).map(|v| v.to_radr_string()).unwrap_or_else(|| ",".to_string());
+                let rounded = format!("{:.*}", decimals, num);
+                let (int_part, frac_part) = rounded.split_once('.').unwrap_or((&rounded, ""));
+                let neg = int_part.starts_with('-');
+                let digits: Vec<char> = int_part.trim_start_matches('-').chars().collect();
+                let mut grouped = String::new();
+                for (i, d) in digits.iter().enumerate() {
+                    if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                        grouped.push_str(&thousands);
+                    }
+                    grouped.push(*d);
+                }
+                let mut out = String::new();
+                if neg { out.push('-'); }
+                out.push_str(&grouped);
+                if decimals > 0 {
+                    out.push_str(&dec_point);
+                    out.push_str(frac_part);
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "parse_str" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] parse_str() butuh 2 argumen ($string, &$result)".to_string());
+                }
+                let raw = args[0].to_radr_string();
+                let mut out = RadrArray::new();
+                for pair in raw.split('&') {
+                    if pair.is_empty() { continue; }
+                    let (k, v) = match pair.split_once('=') {
+                        Some((k, v)) => (k, v),
+                        None => (pair, ""),
+                    };
+                    // PHP: spaces and dots in top-level keys become underscores
+                    let key = k.replace([' ', '.'], "_");
+                    let val = Value::String(url_decode_component(v));
+                    if let Some((base, idx)) = key.split_once('[')
+                        && let Some(idx) = idx.strip_suffix(']')
+                    {
+                        // ponytail: only flat [n] nesting, no deep chains
+                        let base = base.to_string();
+                        let idx_val = if idx.is_empty() {
+                            out.entries.len() as i64
+                        } else {
+                            idx.parse::<i64>().unwrap_or(0)
+                        };
+                        match out.entries.iter_mut().find(|(ek, _)| *ek == ArrayKey::Str(base.clone())) {
+                            Some((_, Value::Array(sub))) => sub.set(ArrayKey::Int(idx_val), val),
+                            _ => {
+                                let mut sub = RadrArray::new();
+                                sub.set(ArrayKey::Int(idx_val), val);
+                                out.entries.push((ArrayKey::Str(base), Value::Array(sub)));
+                            }
+                        }
+                    } else {
+                        out.entries.push((ArrayKey::Str(key), val));
+                    }
+                }
+                // write-back to the by-ref variable happens in eval_call
+                Ok(Some(Value::Array(out)))
+            }
+            "http_build_query" => {
+                let arr = args.first().ok_or("[Runtime Error] http_build_query() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => {
+                        let parts: Vec<String> = a.entries.iter().map(|(k, v)| {
+                            let key = match k {
+                                ArrayKey::Int(i) => i.to_string(),
+                                ArrayKey::Str(s) => s.clone(),
+                            };
+                            format!("{}={}", url_encode_component(&key), url_encode_component(&v.to_radr_string()))
+                        }).collect();
+                        Ok(Some(Value::String(parts.join("&"))))
+                    }
+                    _ => Err("[Runtime Error] http_build_query() hanya menerima array".to_string()),
+                }
+            }
+
+            // --- Phase 2: Array mutation (in-place; eval_call writes args[0] back) ---
+            "array_push" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] array_push() butuh minimal 2 argumen".to_string());
+                }
+                let extra: Vec<Value> = args[1..].to_vec();
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        for v in extra {
+                            a.push(v);
+                        }
+                        Ok(Some(Value::Int(a.entries.len() as i64)))
+                    }
+                    _ => Err("[Runtime Error] array_push() argumen pertama harus array".to_string()),
+                }
+            }
+            "array_pop" => {
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        let popped = a.entries.pop();
+                        // php-src: decrement next free index when popped key was the tail
+                        if let Some((ArrayKey::Int(i), _)) = &popped
+                            && *i == a.next_index - 1
+                        {
+                            a.next_index -= 1;
+                        }
+                        Ok(Some(popped.map(|(_, v)| v).unwrap_or(Value::Null)))
+                    }
+                    _ => Err("[Runtime Error] array_pop() argumen harus array".to_string()),
+                }
+            }
+            "array_shift" => {
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        if a.entries.is_empty() {
+                            return Ok(Some(Value::Null));
+                        }
+                        let (_, first) = a.entries.remove(0);
+                        // php-src: renumber numeric keys in order, keep string keys
+                        let mut k: i64 = 0;
+                        for entry in a.entries.iter_mut() {
+                            if matches!(entry.0, ArrayKey::Int(_)) {
+                                entry.0 = ArrayKey::Int(k);
+                                k += 1;
+                            }
+                        }
+                        a.next_index = k;
+                        Ok(Some(first))
+                    }
+                    _ => Err("[Runtime Error] array_shift() argumen harus array".to_string()),
+                }
+            }
+            "array_unshift" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] array_unshift() butuh minimal 2 argumen".to_string());
+                }
+                let extra: Vec<Value> = args[1..].to_vec();
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        let old = std::mem::take(&mut a.entries);
+                        let mut new = RadrArray::new();
+                        for v in extra {
+                            new.push(v);
+                        }
+                        for (k, v) in old {
+                            match k {
+                                ArrayKey::Str(_) => new.entries.push((k, v)),
+                                ArrayKey::Int(_) => new.push(v),
+                            }
+                        }
+                        new.next_index = new
+                            .entries
+                            .iter()
+                            .filter(|(k, _)| matches!(k, ArrayKey::Int(_)))
+                            .count() as i64;
+                        *a = new;
+                        Ok(Some(Value::Int(a.entries.len() as i64)))
+                    }
+                    _ => Err("[Runtime Error] array_unshift() argumen pertama harus array".to_string()),
+                }
+            }
+            "sort" | "rsort" => {
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        let mut vals: Vec<Value> = a.entries.drain(..).map(|(_, v)| v).collect();
+                        let desc = name == "rsort";
+                        vals.sort_by(|x, y| {
+                            let c = self.compare_values(x, y).unwrap_or(0).cmp(&0);
+                            if desc { c.reverse() } else { c }
+                        });
+                        let n = vals.len();
+                        a.entries = vals
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| (ArrayKey::Int(i as i64), v))
+                            .collect();
+                        a.next_index = n as i64;
+                        Ok(Some(Value::Bool(true)))
+                    }
+                    _ => Err(format!("[Runtime Error] {}() argumen harus array", name)),
+                }
+            }
+            "asort" => {
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        a.entries.sort_by(|(_, x), (_, y)| {
+                            self.compare_values(x, y).unwrap_or(0).cmp(&0)
+                        });
+                        Ok(Some(Value::Bool(true)))
+                    }
+                    _ => Err("[Runtime Error] asort() argumen harus array".to_string()),
+                }
+            }
+            "ksort" => {
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        a.entries.sort_by(|(k1, _), (k2, _)| match (k1, k2) {
+                            (ArrayKey::Int(x), ArrayKey::Int(y)) => x.cmp(y),
+                            (ArrayKey::Str(x), ArrayKey::Str(y)) => x.cmp(y),
+                            (ArrayKey::Int(_), ArrayKey::Str(_)) => std::cmp::Ordering::Less,
+                            (ArrayKey::Str(_), ArrayKey::Int(_)) => std::cmp::Ordering::Greater,
+                        });
+                        Ok(Some(Value::Bool(true)))
+                    }
+                    _ => Err("[Runtime Error] ksort() argumen harus array".to_string()),
+                }
+            }
+            "usort" => {
+                if args.len() < 2 {
+                    return Err("[Runtime Error] usort() butuh 2 argumen ($array, $callback)".to_string());
+                }
+                let cb = args[1].clone();
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        let mut vals: Vec<Value> = a.entries.drain(..).map(|(_, v)| v).collect();
+                        let mut cb_err: Option<String> = None;
+                        vals.sort_by(|x, y| {
+                            if cb_err.is_some() {
+                                return std::cmp::Ordering::Equal;
+                            }
+                            match self.invoke_callable(cb.clone(), vec![x.clone(), y.clone()]) {
+                                Ok(r) => {
+                                    let n = match r {
+                                        Value::Int(i) => i,
+                                        Value::Float(f) => f as i64,
+                                        Value::Bool(b) => i64::from(b),
+                                        Value::String(s) => s.parse::<i64>().unwrap_or(0),
+                                        _ => 0,
+                                    };
+                                    n.cmp(&0)
+                                }
+                                Err(e) => {
+                                    cb_err = Some(e);
+                                    std::cmp::Ordering::Equal
+                                }
+                            }
+                        });
+                        if let Some(e) = cb_err {
+                            return Err(e);
+                        }
+                        let n = vals.len();
+                        a.entries = vals
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| (ArrayKey::Int(i as i64), v))
+                            .collect();
+                        a.next_index = n as i64;
+                        Ok(Some(Value::Bool(true)))
+                    }
+                    _ => Err("[Runtime Error] usort() argumen pertama harus array".to_string()),
+                }
+            }
+
+            // --- Phase 2: Array merge/slice/search ---
+            "array_merge" => {
+                let mut out = RadrArray::new();
+                for arg in args.iter() {
+                    match arg {
+                        Value::Array(a) => {
+                            for (k, v) in &a.entries {
+                                match k {
+                                    ArrayKey::Int(_) => out.push(v.clone()),
+                                    ArrayKey::Str(s) => out.set(ArrayKey::Str(s.clone()), v.clone()),
+                                }
+                            }
+                        }
+                        _ => return Err("[Runtime Error] array_merge() hanya menerima array".to_string()),
+                    }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_merge_recursive" => {
+                fn merge_rec(a: &mut RadrArray, b: &RadrArray) {
+                    for (k, v) in &b.entries {
+                        match k {
+                            ArrayKey::Int(_) => a.push(v.clone()),
+                            ArrayKey::Str(s) => {
+                                let pos = a.entries.iter().position(|(ek, _)| ek == &ArrayKey::Str(s.clone()));
+                                if let Some(i) = pos {
+                                    let mergeable = matches!(&a.entries[i].1, Value::Array(_))
+                                        && matches!(v, Value::Array(_));
+                                    if mergeable {
+                                        let mut left = match a.entries[i].1.clone() {
+                                            Value::Array(x) => x,
+                                            _ => RadrArray::new(),
+                                        };
+                                        let right = match v {
+                                            Value::Array(x) => x,
+                                            _ => continue,
+                                        };
+                                        merge_rec(&mut left, right);
+                                        a.entries[i].1 = Value::Array(left);
+                                    } else {
+                                        a.entries[i].1 = v.clone();
+                                    }
+                                } else {
+                                    a.entries.push((ArrayKey::Str(s.clone()), v.clone()));
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut out = RadrArray::new();
+                for arg in args.iter() {
+                    match arg {
+                        Value::Array(a) => merge_rec(&mut out, a),
+                        _ => return Err("[Runtime Error] array_merge_recursive() hanya menerima array".to_string()),
+                    }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_combine" => {
+                let keys = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_combine() butuh 2 array".to_string()) };
+                let vals = match args.get(1) { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_combine() butuh 2 array".to_string()) };
+                if keys.entries.len() != vals.entries.len() {
+                    return Err("[Runtime Error] array_combine(): jumlah keys dan values harus sama".to_string());
+                }
+                let mut out = RadrArray::new();
+                for ((_, k), (_, v)) in keys.entries.iter().zip(vals.entries.iter()) {
+                    let ak = match k {
+                        Value::Int(i) => ArrayKey::Int(*i),
+                        other => ArrayKey::Str(other.to_radr_string()),
+                    };
+                    out.set(ak, v.clone());
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_slice" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_slice() argumen pertama harus array".to_string()) };
+                let offset = args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(0);
+                let len_arg = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok());
+                let preserve = args.get(3).map(|v| v.is_truthy()).unwrap_or(false);
+                let n = arr.entries.len() as i64;
+                let start = if offset < 0 { (n + offset).max(0) } else { offset.min(n) } as usize;
+                let end = match len_arg {
+                    Some(l) if l >= 0 => ((start as i64) + l).min(n) as usize,
+                    Some(l) => (n + l).max(start as i64) as usize,
+                    None => n as usize,
+                };
+                let mut out = RadrArray::new();
+                for (i, (k, v)) in arr.entries.iter().enumerate() {
+                    if i < start || i >= end { continue; }
+                    if preserve {
+                        out.set(k.clone(), v.clone());
+                    } else {
+                        match k {
+                            ArrayKey::Str(s) => out.set(ArrayKey::Str(s.clone()), v.clone()),
+                            ArrayKey::Int(_) => out.push(v.clone()),
+                        }
+                    }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_splice" => {
+                // Mutation: splice(array, offset, length?, replacement?)
+                if args.is_empty() { return Err("[Runtime Error] array_splice() butuh argumen array".to_string()); }
+                let offset = args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(0);
+                let arr_len = match &args[0] { Value::Array(a) => a.entries.len() as i64, _ => return Err("[Runtime Error] array_splice() argumen pertama harus array".to_string()) };
+                let length = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(arr_len - offset);
+                let repl: Vec<(ArrayKey, Value)> = match args.get(3) {
+                    Some(Value::Array(a)) => a.entries.iter().map(|(_, v)| (ArrayKey::Int(0), v.clone())).collect(),
+                    Some(v) => vec![(ArrayKey::Int(0), v.clone())],
+                    None => Vec::new(),
+                };
+                let start = if offset < 0 { (arr_len + offset).max(0) } else { offset.min(arr_len) } as usize;
+                let end = ((start as i64) + length).clamp(start as i64, arr_len) as usize;
+                match &mut args[0] {
+                    Value::Array(a) => {
+                        let removed: Vec<(ArrayKey, Value)> = a.entries.drain(start..end).collect();
+                        let mut new_entries = a.entries[..start].to_vec();
+                        for (_, v) in &repl { new_entries.push((ArrayKey::Int(0), v.clone())); }
+                        new_entries.extend_from_slice(&a.entries[start..]);
+                        // renumber numeric keys sequentially
+                        let mut k: i64 = 0;
+                        for (ek, _) in new_entries.iter_mut() {
+                            if matches!(ek, ArrayKey::Int(_)) { *ek = ArrayKey::Int(k); k += 1; }
+                        }
+                        a.entries = new_entries;
+                        a.next_index = k;
+                        let mut out = RadrArray::new();
+                        for (ek, v) in removed {
+                            match ek { ArrayKey::Int(_) => out.push(v), ArrayKey::Str(s) => out.set(ArrayKey::Str(s), v) }
+                        }
+                        Ok(Some(Value::Array(out)))
+                    }
+                    _ => Err("[Runtime Error] array_splice() argumen pertama harus array".to_string()),
+                }
+            }
+            "array_chunk" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_chunk() argumen pertama harus array".to_string()) };
+                let size = args.get(1).and_then(|v| v.to_radr_string().parse::<usize>().ok()).unwrap_or(0);
+                if size == 0 { return Err("[Runtime Error] array_chunk() size harus > 0".to_string()); }
+                let preserve = args.get(2).map(|v| v.is_truthy()).unwrap_or(false);
+                let mut outer = RadrArray::new();
+                let mut chunk = RadrArray::new();
+                for (i, (k, v)) in arr.entries.iter().enumerate() {
+                    if preserve { chunk.set(k.clone(), v.clone()); }
+                    else { match k { ArrayKey::Str(s) => chunk.set(ArrayKey::Str(s.clone()), v.clone()), ArrayKey::Int(_) => chunk.push(v.clone()) } }
+                    if chunk.entries.len() == size || i == arr.entries.len() - 1 {
+                        outer.push(Value::Array(chunk));
+                        chunk = RadrArray::new();
+                    }
+                }
+                Ok(Some(Value::Array(outer)))
+            }
+            "array_column" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_column() argumen pertama harus array".to_string()) };
+                let col = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let index_key = args.get(2).map(|v| v.to_radr_string());
+                let mut out = RadrArray::new();
+                for (_, row_v) in &arr.entries {
+                    if let Value::Array(row) = row_v {
+                        let found = row.entries.iter().find(|(k, _)| match k { ArrayKey::Str(s) => s == &col, ArrayKey::Int(i) => i.to_string() == col });
+                        if let Some((_, v)) = found {
+                            if let Some(ref ik) = index_key {
+                                let idx = row.entries.iter().find(|(k, _)| match k { ArrayKey::Str(s) => s == ik, ArrayKey::Int(i) => &i.to_string() == ik }).map(|(_, v)| match v { Value::Int(i) => ArrayKey::Int(*i), other => ArrayKey::Str(other.to_radr_string()) });
+                                if let Some(ik2) = idx { out.set(ik2, v.clone()); } else { out.push(v.clone()); }
+                            } else {
+                                out.push(v.clone());
+                            }
+                        }
+                    }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_unique" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_unique() argumen pertama harus array".to_string()) };
+                let mut out = RadrArray::new();
+                let mut seen: Vec<Value> = Vec::new();
+                for (k, v) in &arr.entries {
+                    if !seen.iter().any(|s| self.is_loose_equal(s, v)) {
+                        seen.push(v.clone());
+                        out.set(k.clone(), v.clone());
+                    }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_reverse" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_reverse() argumen pertama harus array".to_string()) };
+                let preserve = args.get(1).map(|v| v.is_truthy()).unwrap_or(false);
+                let mut out = RadrArray::new();
+                let mut rev: Vec<_> = arr.entries.clone();
+                rev.reverse();
+                for (k, v) in rev {
+                    if preserve { out.set(k, v); }
+                    else { match k { ArrayKey::Str(s) => out.set(ArrayKey::Str(s), v), ArrayKey::Int(_) => out.push(v) } }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_flip" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_flip() argumen pertama harus array".to_string()) };
+                let mut out = RadrArray::new();
+                for (k, v) in &arr.entries {
+                    let new_key = match v { Value::Int(i) => ArrayKey::Int(*i), other => ArrayKey::Str(other.to_radr_string()) };
+                    let new_val = match k { ArrayKey::Int(i) => Value::Int(*i), ArrayKey::Str(s) => Value::String(s.clone()) };
+                    out.set(new_key, new_val);
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_diff" => {
+                let base = match args.first() { Some(Value::Array(a)) => a.clone(), _ => return Err("[Runtime Error] array_diff() argumen pertama harus array".to_string()) };
+                let mut others: Vec<Value> = Vec::new();
+                for arg in args.iter().skip(1) {
+                    if let Value::Array(a) = arg { for (_, v) in &a.entries { others.push(v.clone()); } }
+                }
+                let mut out = RadrArray::new();
+                for (k, v) in &base.entries {
+                    if !others.iter().any(|o| self.is_loose_equal(o, v)) { out.set(k.clone(), v.clone()); }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_intersect" => {
+                let base = match args.first() { Some(Value::Array(a)) => a.clone(), _ => return Err("[Runtime Error] array_intersect() argumen pertama harus array".to_string()) };
+                let mut others: Vec<&RadrArray> = Vec::new();
+                for arg in args.iter().skip(1) { if let Value::Array(a) = arg { others.push(a); } }
+                let mut out = RadrArray::new();
+                for (k, v) in &base.entries {
+                    let in_all = others.iter().all(|o| o.entries.iter().any(|(_, ov)| self.is_loose_equal(ov, v)));
+                    if in_all { out.set(k.clone(), v.clone()); }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "array_key_exists" => {
+                let key = args.first().map(|v| match v { Value::Int(i) => ArrayKey::Int(*i), other => ArrayKey::Str(other.to_radr_string()) }).ok_or("[Runtime Error] array_key_exists() butuh 2 argumen")?;
+                let arr = match args.get(1) { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_key_exists() argumen ke-2 harus array".to_string()) };
+                Ok(Some(Value::Bool(arr.entries.iter().any(|(k, _)| k == &key))))
+            }
+            "array_search" => {
+                let needle = args.first().ok_or("[Runtime Error] array_search() butuh 2 argumen")?;
+                let arr = match args.get(1) { Some(Value::Array(a)) => a, _ => return Err("[Runtime Error] array_search() argumen ke-2 harus array".to_string()) };
+                let strict = args.get(2).map(|v| v.is_truthy()).unwrap_or(false);
+                for (k, v) in &arr.entries {
+                    let ok = if strict { self.is_strict_equal(v, needle) } else { self.is_loose_equal(v, needle) };
+                    if ok { return Ok(Some(match k { ArrayKey::Int(i) => Value::Int(*i), ArrayKey::Str(s) => Value::String(s.clone()) })); }
+                }
+                Ok(Some(Value::Bool(false)))
+            }
+            "array_reduce" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a.clone(), _ => return Err("[Runtime Error] array_reduce() argumen pertama harus array".to_string()) };
+                let cb = args.get(1).cloned().ok_or("[Runtime Error] array_reduce() butuh callback")?;
+                let mut carry = args.get(2).cloned().unwrap_or(Value::Null);
+                for (_, v) in &arr.entries {
+                    carry = self.invoke_callable(cb.clone(), vec![carry, v.clone()])?;
+                }
+                Ok(Some(carry))
+            }
+            "extract" => {
+                let arr = match args.first() { Some(Value::Array(a)) => a.clone(), _ => return Err("[Runtime Error] extract() butuh array".to_string()) };
+                let mut n: i64 = 0;
+                for (k, v) in &arr.entries {
+                    if let ArrayKey::Str(s) = k {
+                        self.set_var(s, v.clone());
+                        n += 1;
+                    }
+                }
+                Ok(Some(Value::Int(n)))
+            }
+            "compact" => {
+                let mut out = RadrArray::new();
+                for arg in args.iter() {
+                    let name = arg.to_radr_string();
+                    if let Ok(val) = self.get_var(&name) {
+                        out.set(ArrayKey::Str(name), val);
+                    }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+
+            // --- Phase 2: Date/Time ---
+            "time" => { Ok(Some(Value::Int(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64))) }
+            "microtime" => {
+                let as_float = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+                let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let sec = d.as_secs() as f64;
+                let usec = d.subsec_micros() as f64 / 1_000_000.0;
+                if as_float { Ok(Some(Value::Float(sec + usec))) }
+                else { Ok(Some(Value::String(format!("{:.8} {}", usec, d.as_secs())))) }
+            }
+            "date" => {
+                let fmt = args.first().ok_or("[Runtime Error] date() butuh minimal 1 argumen")?.to_radr_string();
+                let ts = args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok())
+                    .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64);
+                Ok(Some(Value::String(php_date_format(&fmt, ts, false))))
+            }
+            "gmdate" => {
+                let fmt = args.first().ok_or("[Runtime Error] gmdate() butuh minimal 1 argumen")?.to_radr_string();
+                let ts = args.get(2-1).and_then(|v| v.to_radr_string().parse::<i64>().ok())
+                    .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64);
+                Ok(Some(Value::String(php_date_format(&fmt, ts, true))))
+            }
+            "mktime" => {
+                let h = args.first().and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(0);
+                let m = args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(0);
+                let s = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(0);
+                let mo = args.get(3).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1);
+                let d = args.get(4).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1);
+                let y = args.get(5).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1970);
+                Ok(Some(Value::Int(php_mktime(h,m,s,mo,d,y))))
+            }
+            "strtotime" => {
+                let s = args.first().ok_or("[Runtime Error] strtotime() butuh 1 argumen")?.to_radr_string();
+                let base = args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok())
+                    .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64);
+                match php_strtotime(&s, base) { Some(ts)=>Ok(Some(Value::Int(ts))), None=>Ok(Some(Value::Bool(false))) }
+            }
+
+            // --- Phase 2: Session ---
+            "session_start" => {
+                if self.session_started { return Ok(Some(Value::Bool(true))); }
+                if self.session_id.is_none() {
+                    let id = format!("{:x}", Self::rand_u64());
+                    self.session_id = Some(id.clone());
+                }
+                self.session_started = true;
+                Ok(Some(Value::Bool(true)))
+            }
+            "session_destroy" => {
+                if let Some(ref id) = self.session_id { self.session_data.remove(id); }
+                self.session_started = false;
+                self.session_id = None;
+                Ok(Some(Value::Bool(true)))
+            }
+            "session_id" => {
+                if args.is_empty() {
+                    Ok(Some(self.session_id.clone().map(Value::String).unwrap_or(Value::Null)))
+                } else {
+                    let new_id = args[0].to_radr_string();
+                    if let Some(old) = self.session_id.take() && let Some(data) = self.session_data.remove(&old) {
+                        self.session_data.insert(new_id.clone(), data);
+                    }
+                    self.session_id = Some(new_id.clone());
+                    Ok(Some(Value::String(new_id)))
+                }
+            }
+            "setcookie" => {
+                // ponytail: records Set-Cookie header only; no client-side cookie jar.
+                let name = args.first().ok_or("[Runtime Error] setcookie() butuh nama cookie")?.to_radr_string();
+                let val = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                self.response_headers.push(("Set-Cookie".to_string(), format!("{}={}", name, val)));
+                Ok(Some(Value::Bool(true)))
+            }
+
+            // --- Phase 2: URL/Env/System/Debug ---
+            // --- Phase 2: Hash/Crypto ---
+            "md5" => { let s=args.first().ok_or("[Runtime Error] md5() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(format!("{:x}", md5::compute(s.as_bytes()))))) }
+            "sha1" => { let s=args.first().ok_or("[Runtime Error] sha1() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(format!("{:x}", sha1::Sha1::digest(s.as_bytes()))))) }
+            "hash" => {
+                let algo=args.first().ok_or("[Runtime Error] hash() butuh 2 argumen")?.to_radr_string();
+                let data=args.get(1).ok_or("[Runtime Error] hash() butuh 2 argumen")?.to_radr_string();
+                let hex = match algo.as_str() {
+                    "md5" => format!("{:x}", md5::compute(data.as_bytes())),
+                    "sha1" => format!("{:x}", sha1::Sha1::digest(data.as_bytes())),
+                    "sha256" => format!("{:x}", sha2::Sha256::digest(data.as_bytes())),
+                    "sha512" => format!("{:x}", sha2::Sha256::digest(data.as_bytes())),
+                    _ => return Err(format!("[Runtime Error] hash(): algoritma '{}' tidak didukung", algo)),
+                };
+                Ok(Some(Value::String(hex)))
+            }
+            "password_hash" => {
+                let pass=args.first().ok_or("[Runtime Error] password_hash() butuh 2 argumen")?.to_radr_string();
+                let algo=args.get(1).map(|v| v.to_radr_string()).unwrap_or_else(|| "default".to_string());
+                let cost = args.get(2).and_then(|v| v.to_radr_string().parse::<u32>().ok()).unwrap_or(10);
+                let hash = match algo.as_str() {
+                    "default"|"2y" => bcrypt::hash(pass, cost).map_err(|e| format!("[Runtime Error] password_hash: {}", e))?,
+                    _ => return Err(format!("[Runtime Error] password_hash(): algoritma '{}' tidak didukung", algo)),
+                };
+                Ok(Some(Value::String(hash)))
+            }
+            "password_verify" => {
+                let pass=args.first().ok_or("[Runtime Error] password_verify() butuh 2 argumen")?.to_radr_string();
+                let hash=args.get(1).ok_or("[Runtime Error] password_verify() butuh 2 argumen")?.to_radr_string();
+                Ok(Some(Value::Bool(bcrypt::verify(pass, &hash).unwrap_or(false))))
+            }
+
+            // --- Phase 2: Regex (PCRE-ish subset via regex crate) ---
+            "preg_match" => {
+                let pat = args.first().ok_or("[Runtime Error] preg_match() butuh pattern")?.to_radr_string();
+                let subject = args.get(1).ok_or("[Runtime Error] preg_match() butuh subject")?.to_radr_string();
+                let re = Self::php_regex(&pat)?;
+                let found = re.captures(&subject);
+                if let Some(ref caps) = found && args.len() >= 3 {
+                    let mut arr = RadrArray::new();
+                    for i in 0..caps.len() {
+                        if let Some(m) = caps.get(i) { arr.push(Value::String(m.as_str().to_string())); }
+                        else { arr.push(Value::String(String::new())); }
+                    }
+                }
+                // matches writeback
+                if args.len() >= 3 {
+                    let mut arr = RadrArray::new();
+                    if let Some(caps) = found.as_ref() {
+                        for i in 0..caps.len() {
+                            if let Some(m)=caps.get(i) { arr.push(Value::String(m.as_str().to_string())); } else { arr.push(Value::String(String::new())); }
+                        }
+                    }
+                    args[2] = Value::Array(arr);
+                }
+                Ok(Some(Value::Int(if found.is_some(){1}else{0})))
+            }
+            "preg_match_all" => {
+                let pat = args.first().ok_or("[Runtime Error] preg_match_all() butuh pattern")?.to_radr_string();
+                let subject = args.get(1).ok_or("[Runtime Error] preg_match_all() butuh subject")?.to_radr_string();
+                let re = Self::php_regex(&pat)?;
+                let mut full = RadrArray::new();
+                let mut count: i64 = 0;
+                for caps in re.captures_iter(&subject) {
+                    if let Some(m)=caps.get(0) { full.push(Value::String(m.as_str().to_string())); }
+                    count += 1;
+                }
+                if args.len() >= 3 { args[2] = Value::Array(full.clone()); }
+                Ok(Some(Value::Int(count)))
+            }
+            "preg_replace" => {
+                let pat = args.first().ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
+                let repl = args.get(1).ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
+                let subject = args.get(2).ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
+                let re = Self::php_regex(&pat)?;
+                // ponytail: $1/$0 backrefs not translated; literal replacement
+                let out = re.replace_all(&subject, repl.as_str()).into_owned();
+                Ok(Some(Value::String(out)))
+            }
+            "preg_split" => {
+                let pat = args.first().ok_or("[Runtime Error] preg_split() butuh 2 argumen")?.to_radr_string();
+                let subject = args.get(1).ok_or("[Runtime Error] preg_split() butuh 2 argumen")?.to_radr_string();
+                let re = Self::php_regex(&pat)?;
+                let mut out = RadrArray::new();
+                for part in re.split(&subject) { out.push(Value::String(part.to_string())); }
+                Ok(Some(Value::Array(out)))
+            }
+
+            // --- Phase 2: Filesystem/Path/IO ---
+            "file_get_contents" => {
+                let p=args.first().ok_or("[Runtime Error] file_get_contents() butuh 1 argumen")?.to_radr_string();
+                let rp=self.resolve_relative_path(&p);
+                let data=std::fs::read_to_string(&rp).map_err(|e| format!("[Runtime Error] file_get_contents({}): {}", rp.display(), e))?;
+                Ok(Some(Value::String(data)))
+            }
+            "file_put_contents" => {
+                let p=args.first().ok_or("[Runtime Error] file_put_contents() butuh 2 argumen")?.to_radr_string();
+                let data=args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let flags=args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(0);
+                let rp=self.resolve_relative_path(&p);
+                if let Some(parent)=rp.parent() { let _=std::fs::create_dir_all(parent); }
+                let n = if flags & 8 != 0 { // FILE_APPEND
+                    use std::io::Write;
+                    let mut f=std::fs::OpenOptions::new().create(true).append(true).open(&rp).map_err(|e| format!("[Runtime Error] file_put_contents({}): {}", rp.display(), e))?;
+                    f.write_all(data.as_bytes()).map_err(|e| format!("[Runtime Error] file_put_contents: {}", e))?;
+                    data.len()
+                } else {
+                    std::fs::write(&rp, data.as_bytes()).map_err(|e| format!("[Runtime Error] file_put_contents({}): {}", rp.display(), e))?;
+                    data.len()
+                };
+                Ok(Some(Value::Int(n as i64)))
+            }
+            "unlink" => { let p=args.first().ok_or("[Runtime Error] unlink() butuh 1 argumen")?.to_radr_string(); let rp=self.resolve_relative_path(&p); Ok(Some(Value::Bool(std::fs::remove_file(&rp).is_ok()))) }
+            "rename" => { let a=args.first().ok_or("[Runtime Error] rename() butuh 2 argumen")?.to_radr_string(); let b=args.get(1).ok_or("[Runtime Error] rename() butuh 2 argumen")?.to_radr_string(); let ra=self.resolve_relative_path(&a); let rb=self.resolve_relative_path(&b); Ok(Some(Value::Bool(std::fs::rename(&ra,&rb).is_ok()))) }
+            "copy" => { let a=args.first().ok_or("[Runtime Error] copy() butuh 2 argumen")?.to_radr_string(); let b=args.get(1).ok_or("[Runtime Error] copy() butuh 2 argumen")?.to_radr_string(); let ra=self.resolve_relative_path(&a); let rb=self.resolve_relative_path(&b); Ok(Some(Value::Bool(std::fs::copy(&ra,&rb).is_ok()))) }
+            "mkdir" => { let p=args.first().ok_or("[Runtime Error] mkdir() butuh 1 argumen")?.to_radr_string(); let recursive=args.get(2).map(|v| v.is_truthy()).unwrap_or(false); let rp=self.resolve_relative_path(&p); let r= if recursive { std::fs::create_dir_all(&rp) } else { std::fs::create_dir(&rp) }; Ok(Some(Value::Bool(r.is_ok()))) }
+            "rmdir" => { let p=args.first().ok_or("[Runtime Error] rmdir() butuh 1 argumen")?.to_radr_string(); let rp=self.resolve_relative_path(&p); Ok(Some(Value::Bool(std::fs::remove_dir(&rp).is_ok()))) }
+            "scandir" => {
+                let p=args.first().ok_or("[Runtime Error] scandir() butuh 1 argumen")?.to_radr_string();
+                let rp=self.resolve_relative_path(&p);
+                let rd=std::fs::read_dir(&rp).map_err(|e| format!("[Runtime Error] scandir({}): {}", rp.display(), e))?;
+                let mut names: Vec<String> = vec![".".to_string(), "..".to_string()];
+                for e in rd.flatten() { names.push(e.file_name().to_string_lossy().into_owned()); }
+                names.sort();
+                let mut out=RadrArray::new(); for n in names { out.push(Value::String(n)); }
+                Ok(Some(Value::Array(out)))
+            }
+            "glob" => {
+                let pattern=args.first().ok_or("[Runtime Error] glob() butuh 1 argumen")?.to_radr_string();
+                // ponytail: only `*` and `?` in final path segment, no **; upgrade to glob crate if needed.
+                let p=std::path::PathBuf::from(&pattern);
+                let (dir, pat) = match (p.parent(), p.file_name()) {
+                    (Some(d), Some(f)) => (if d.as_os_str().is_empty(){ std::path::PathBuf::from(".") } else { d.to_path_buf() }, f.to_string_lossy().into_owned()),
+                    _ => (std::path::PathBuf::from("."), pattern.clone()),
+                };
+                let mut out=RadrArray::new();
+                if let Ok(rd)=std::fs::read_dir(&dir) {
+                    let mut matches: Vec<String> = Vec::new();
+                    for e in rd.flatten() {
+                        let name=e.file_name().to_string_lossy().into_owned();
+                        if glob_match(&pat, &name) {
+                            let full = dir.join(&name).to_string_lossy().into_owned();
+                            matches.push(full);
+                        }
+                    }
+                    matches.sort();
+                    for m in matches { out.push(Value::String(m)); }
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "is_readable" => { let p=args.first().map(|v| v.to_radr_string()).unwrap_or_default(); let rp=self.resolve_relative_path(&p); Ok(Some(Value::Bool(std::fs::metadata(&rp).map(|m| !m.permissions().readonly()).unwrap_or(false)))) }
+            "is_writable" | "is_writeable" => { let p=args.first().map(|v| v.to_radr_string()).unwrap_or_default(); let rp=self.resolve_relative_path(&p); Ok(Some(Value::Bool(std::fs::metadata(&rp).map(|m| !m.permissions().readonly()).unwrap_or(false)))) }
+            "realpath" => { let p=args.first().map(|v| v.to_radr_string()).unwrap_or_default(); let rp=self.resolve_relative_path(&p); match std::fs::canonicalize(&rp) { Ok(c)=>Ok(Some(Value::String(c.to_string_lossy().into_owned()))), Err(_)=>Ok(Some(Value::Bool(false))) } }
+            "dirname" => { let p=args.first().map(|v| v.to_radr_string()).unwrap_or_default(); let pb=std::path::PathBuf::from(&p); Ok(Some(Value::String(pb.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into())))) }
+            "basename" => { let p=args.first().map(|v| v.to_radr_string()).unwrap_or_default(); let suf=args.get(1).map(|v| v.to_radr_string()); let name=std::path::Path::new(&p).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default(); let out=match suf { Some(s) if name.ends_with(&s)=>name[..name.len()-s.len()].to_string(), _=>name }; Ok(Some(Value::String(out))) }
+            "pathinfo" => {
+                let p=args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let flags=args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok());
+                let pb=std::path::PathBuf::from(&p);
+                let dirname=pb.parent().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| ".".into());
+                let basename=pb.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                let extension=pb.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                let filename=pb.file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+                match flags {
+                    Some(1) => Ok(Some(Value::String(dirname))),
+                    Some(2) => Ok(Some(Value::String(basename))),
+                    Some(4) => Ok(Some(Value::String(extension))),
+                    Some(8) => Ok(Some(Value::String(filename))),
+                    _ => { let mut arr=RadrArray::new();
+                        arr.set(ArrayKey::Str("dirname".into()), Value::String(dirname));
+                        arr.set(ArrayKey::Str("basename".into()), Value::String(basename));
+                        arr.set(ArrayKey::Str("extension".into()), Value::String(extension));
+                        arr.set(ArrayKey::Str("filename".into()), Value::String(filename));
+                        Ok(Some(Value::Array(arr))) }
+                }
+            }
+
+            "parse_url" => {
+                let u = args.first().ok_or("[Runtime Error] parse_url() butuh 1 argumen")?.to_radr_string();
+                let comp = args.get(1).and_then(|v| v.to_radr_string().parse::<i64>().ok());
+                let mut out = RadrArray::new();
+                // ponytail: minimal parser (scheme://host:port/path?query#fragment, user:pass@)
+                let mut rest = u.clone();
+                if let Some((scheme, r)) = rest.split_once("://") { out.set(ArrayKey::Str("scheme".into()), Value::String(scheme.into())); rest = r.to_string(); }
+                let frag_split: Vec<&str> = rest.splitn(2,'#').collect();
+                if frag_split.len()==2 { out.set(ArrayKey::Str("fragment".into()), Value::String(frag_split[1].into())); rest = frag_split[0].to_string(); }
+                let q_split: Vec<&str> = rest.splitn(2,'?').collect();
+                if q_split.len()==2 { out.set(ArrayKey::Str("query".into()), Value::String(q_split[1].into())); rest = q_split[0].to_string(); }
+                let slash = rest.find('/');
+                let (authority, path) = if let Some(i)=slash { (&rest[..i], Some(&rest[i..])) } else { (rest.as_str(), None) };
+                if !authority.is_empty() {
+                    let (auth, hostport) = if let Some((a,h)) = authority.rsplit_once('@') {
+                        if let Some((user,pass)) = a.split_once(':') { out.set(ArrayKey::Str("user".into()), Value::String(user.into())); out.set(ArrayKey::Str("pass".into()), Value::String(pass.into())); }
+                        else { out.set(ArrayKey::Str("user".into()), Value::String(a.into())); }
+                        (Some(a), h)
+                    } else { (None, authority) };
+                    let _ = auth;
+                    if let Some((h,p)) = hostport.rsplit_once(':') {
+                        if let Ok(port)=p.parse::<i64>() { out.set(ArrayKey::Str("host".into()), Value::String(h.into())); out.set(ArrayKey::Str("port".into()), Value::Int(port)); }
+                        else { out.set(ArrayKey::Str("host".into()), Value::String(hostport.into())); }
+                    } else if !hostport.is_empty() { out.set(ArrayKey::Str("host".into()), Value::String(hostport.into())); }
+                }
+                if let Some(p)=path { out.set(ArrayKey::Str("path".into()), Value::String(p.into())); }
+                if let Some(c)=comp {
+                    let key = match c { 0=>"scheme",1=>"host",2=>"port",3=>"user",4=>"pass",5=>"path",6=>"query",7=>"fragment", _=>"" };
+                    if key.is_empty() { return Ok(Some(Value::Null)); }
+                    return Ok(Some(out.entries.iter().find(|(k,_)| matches!(k, ArrayKey::Str(s) if s==key)).map(|(_,v)| v.clone()).unwrap_or(Value::Null)));
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "getenv" => {
+                let name = args.first().map(|v| v.to_radr_string());
+                match name {
+                    None => {
+                        let mut arr = RadrArray::new();
+                        for (k,v) in std::env::vars() { arr.set(ArrayKey::Str(k), Value::String(v)); }
+                        Ok(Some(Value::Array(arr)))
+                    }
+                    Some(n) => Ok(Some(std::env::var(&n).map(Value::String).unwrap_or(Value::Bool(false)))),
+                }
+            }
+            "putenv" => {
+                let assignment = args.first().ok_or("[Runtime Error] putenv() butuh 1 argumen")?.to_radr_string();
+                if let Some((k,_v)) = assignment.split_once('=') {
+                    // SAFETY: single-threaded runtime; PHP putenv is process-global too.
+                    unsafe { std::env::set_var(k, _v); }
+                }
+                Ok(Some(Value::Bool(true)))
+            }
+            "error_reporting" => { Ok(Some(Value::Int(0))) } // ponytail: no error-level mask engine
+            "version_compare" => {
+                let a=args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let b=args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let op=args.get(2).map(|v| v.to_radr_string());
+                let ord = version_cmp(&a,&b);
+                Ok(Some(match op.as_deref() {
+                    Some("<")|Some("lt") => Value::Bool(ord < 0),
+                    Some("<=")|Some("le") => Value::Bool(ord <= 0),
+                    Some(">")|Some("gt") => Value::Bool(ord > 0),
+                    Some(">=")|Some("ge") => Value::Bool(ord >= 0),
+                    Some("==")|Some("=")|Some("eq") => Value::Bool(ord == 0),
+                    Some("!=")|Some("<>")|Some("ne") => Value::Bool(ord != 0),
+                    _ => Value::Int(ord as i64),
+                }))
+            }
+            "phpversion" => { Ok(Some(Value::String("8.1.0-rshp".to_string()))) }
+            "var_dump" => {
+                for (i,arg) in args.iter().enumerate() { if i>0 { self.output.push(' '); } self.output.push_str(&php_var_dump(arg,0)); }
+                Ok(Some(Value::Null))
+            }
+            "print_r" => {
+                let v = args.first().cloned().unwrap_or(Value::Null);
+                let ret = args.get(1).map(|v| v.is_truthy()).unwrap_or(false);
+                let s = php_print_r(&v,0);
+                if ret { Ok(Some(Value::String(s))) } else { self.output.push_str(&s); Ok(Some(Value::Bool(true))) }
+            }
+            "var_export" => {
+                let v = args.first().cloned().unwrap_or(Value::Null);
+                let ret = args.get(1).map(|v| v.is_truthy()).unwrap_or(false);
+                let s = php_var_export(&v,0);
+                if ret { Ok(Some(Value::String(s))) } else { self.output.push_str(&s); Ok(Some(Value::Null)) }
+            }
+
+            // --- Phase 2: Math ---
+            "abs" => { let v=args.first().ok_or("[Runtime Error] abs() butuh 1 argumen")?; Ok(Some(match v { Value::Int(i)=>Value::Int(i.abs()), Value::Float(f)=>Value::Float(f.abs()), other=>Value::Float(other.to_radr_string().parse::<f64>().unwrap_or(0.0).abs()) })) }
+            "ceil" => { let v=args.first().ok_or("[Runtime Error] ceil() butuh 1 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0); Ok(Some(Value::Float(v.ceil()))) }
+            "floor" => { let v=args.first().ok_or("[Runtime Error] floor() butuh 1 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0); Ok(Some(Value::Float(v.floor()))) }
+            "round" => {
+                let v=args.first().ok_or("[Runtime Error] round() butuh 1 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0);
+                let prec=args.get(1).and_then(|p| p.to_radr_string().parse::<i32>().ok()).unwrap_or(0);
+                let factor=10f64.powi(prec);
+                let shifted=v*factor;
+                // PHP_ROUND_HALF_UP
+                let r=if shifted>=0.0 {(shifted+0.5).floor()} else {(shifted-0.5).ceil()};
+                Ok(Some(Value::Float(r/factor)))
+            }
+            "min" => {
+                if args.is_empty() { return Err("[Runtime Error] min() butuh minimal 1 argumen".to_string()); }
+                let vals: Vec<Value> = if args.len()==1 { if let Value::Array(a)=&args[0] { a.entries.iter().map(|(_,v)| v.clone()).collect() } else { args.to_vec() } } else { args.to_vec() };
+                let mut best=vals.first().cloned().ok_or("[Runtime Error] min() array kosong")?;
+                for v in vals.iter().skip(1) { if self.compare_values(v,&best).unwrap_or(0) < 0 { best=v.clone(); } }
+                Ok(Some(best))
+            }
+            "max" => {
+                if args.is_empty() { return Err("[Runtime Error] max() butuh minimal 1 argumen".to_string()); }
+                let vals: Vec<Value> = if args.len()==1 { if let Value::Array(a)=&args[0] { a.entries.iter().map(|(_,v)| v.clone()).collect() } else { args.to_vec() } } else { args.to_vec() };
+                let mut best=vals.first().cloned().ok_or("[Runtime Error] max() array kosong")?;
+                for v in vals.iter().skip(1) { if self.compare_values(v,&best).unwrap_or(0) > 0 { best=v.clone(); } }
+                Ok(Some(best))
+            }
+            "rand" | "mt_rand" => {
+                let (minv,maxv) = match (args.first(), args.get(1)) {
+                    (Some(a), Some(b)) => (a.to_radr_string().parse::<i64>().unwrap_or(0), b.to_radr_string().parse::<i64>().unwrap_or(i64::MAX)),
+                    _ => (0i64, 2_147_483_647i64),
+                };
+                let (lo,hi) = if minv<=maxv {(minv,maxv)} else {(maxv,minv)};
+                let span = (hi as u64).wrapping_sub(lo as u64).wrapping_add(1);
+                let n = if span==0 { lo } else { lo + (Self::rand_u64() % span) as i64 };
+                Ok(Some(Value::Int(n)))
+            }
+            "random_int" => {
+                let minv=args.first().ok_or("[Runtime Error] random_int() butuh 2 argumen")?.to_radr_string().parse::<i64>().unwrap_or(0);
+                let maxv=args.get(1).ok_or("[Runtime Error] random_int() butuh 2 argumen")?.to_radr_string().parse::<i64>().unwrap_or(0);
+                if minv>maxv { return Err("[Runtime Error] random_int(): min > max".to_string()); }
+                let span=(maxv as u64).wrapping_sub(minv as u64).wrapping_add(1);
+                let n = if span==0 { minv } else { minv + (Self::rand_u64() % span) as i64 };
+                Ok(Some(Value::Int(n)))
+            }
+            "pow" => {
+                let base=args.first().ok_or("[Runtime Error] pow() butuh 2 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0);
+                let exp=args.get(1).ok_or("[Runtime Error] pow() butuh 2 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0);
+                let r=base.powf(exp);
+                if r.fract()==0.0 && r>= (i64::MIN as f64) && r <= (i64::MAX as f64) { Ok(Some(Value::Int(r as i64))) } else { Ok(Some(Value::Float(r))) }
+            }
+            "sqrt" => { let v=args.first().ok_or("[Runtime Error] sqrt() butuh 1 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0); Ok(Some(Value::Float(v.sqrt()))) }
+
+            // --- Phase 2: Encoding ---
+            "base64_encode" => { let s=args.first().ok_or("[Runtime Error] base64_encode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(base64_encode_bytes(s.as_bytes())))) }
+            "base64_decode" => { let s=args.first().ok_or("[Runtime Error] base64_decode() butuh 1 argumen")?.to_radr_string(); match base64_decode_bytes(&s) { Some(b)=>Ok(Some(Value::String(String::from_utf8_lossy(&b).into_owned()))), None=>Ok(Some(Value::Bool(false))) } }
+            "urlencode" => { let s=args.first().ok_or("[Runtime Error] urlencode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(url_encode_component(&s)))) }
+            "urldecode" => { let s=args.first().ok_or("[Runtime Error] urldecode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(url_decode_component(&s)))) }
+            "bin2hex" => { let s=args.first().ok_or("[Runtime Error] bin2hex() butuh 1 argumen")?.to_radr_string(); let mut o=String::new(); for b in s.as_bytes(){ o.push_str(&format!("{:02x}", b)); } Ok(Some(Value::String(o))) }
+            "uniqid" => {
+                let prefix=args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let hex=format!("{:08x}{:05x}", now.as_secs() as u32, now.subsec_micros() & 0xfffff);
+                Ok(Some(Value::String(format!("{}{}", prefix, hex))))
+            }
+            "random_bytes" => {
+                let len=args.first().ok_or("[Runtime Error] random_bytes() butuh 1 argumen")?.to_radr_string().parse::<usize>().unwrap_or(0);
+                let mut bytes=vec![0u8; len];
+                // ponytail: non-crypto PRNG from time+pid; upgrade to getrandom/os rng when needed.
+                let mut seed=Self::rand_u64();
+                for b in bytes.iter_mut() { seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17; *b = (seed & 0xff) as u8; }
+                Ok(Some(Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+            }
+
             // --- SQLite Database Functions ---
             "db_connect" => {
                 let path = args
@@ -2018,17 +3695,33 @@ impl Interpreter {
             "function_exists" => {
                 let fn_name = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let builtins = [
-                    "strlen", "str_replace", "strtolower", "strtoupper", "trim", "explode",
-                    "implode", "substr", "str_contains", "str_starts_with", "str_ends_with",
-                    "strpos", "strrpos", "stripos", "htmlspecialchars", "strip_tags",
-                    "count", "array_push", "array_pop", "array_merge", "array_keys",
-                    "array_values", "in_array", "array_key_exists", "json_encode", "json_decode",
-                    "json_validate", "header", "http_response_code", "db_connect", "db_exec",
-                    "db_query", "db_last_insert_id", "file_exists", "is_file", "is_dir",
-                    "readfile", "is_null", "is_bool", "is_int", "is_float", "is_numeric",
-                    "is_string", "is_array", "is_object", "is_callable", "get_class",
-                    "function_exists", "class_exists", "method_exists", "property_exists",
-                    "call_user_func", "call_user_func_array",
+                    "strlen", "str_replace", "str_ireplace", "strtolower", "strtoupper", "trim", "ltrim", "rtrim",
+                    "explode", "implode", "substr", "str_contains", "str_starts_with", "str_ends_with",
+                    "strpos", "strrpos", "stripos", "htmlspecialchars", "htmlspecialchars_decode", "strip_tags",
+                    "str_pad", "str_repeat", "nl2br", "sprintf", "printf", "number_format", "parse_str", "http_build_query",
+                    "count", "array_push", "array_pop", "array_shift", "array_unshift",
+                    "array_merge", "array_merge_recursive", "array_combine", "array_slice", "array_splice",
+                    "array_chunk", "array_column", "array_unique", "array_reverse", "array_flip",
+                    "array_diff", "array_intersect", "array_key_exists", "array_search", "array_reduce",
+                    "array_keys", "array_values", "array_first", "array_last", "array_is_list", "array_map", "array_filter", "array_find", "array_all", "array_any",
+                    "sort", "rsort", "asort", "ksort", "usort", "extract", "compact", "in_array",
+                    "file_get_contents", "file_put_contents", "unlink", "rename", "copy",
+                    "mkdir", "rmdir", "scandir", "glob", "is_readable", "is_writable", "is_writeable",
+                    "realpath", "dirname", "basename", "pathinfo",
+                    "time", "microtime", "date", "strtotime", "mktime", "gmdate",
+                    "abs", "ceil", "floor", "round", "min", "max", "rand", "mt_rand", "random_int", "pow", "sqrt",
+                    "base64_encode", "base64_decode", "urlencode", "urldecode", "md5", "sha1", "hash",
+                    "password_hash", "password_verify", "uniqid", "random_bytes", "bin2hex",
+                    "parse_url", "getenv", "putenv", "error_reporting", "version_compare", "phpversion",
+                    "print_r", "var_dump", "var_export",
+                    "preg_match", "preg_match_all", "preg_replace", "preg_split",
+                    "session_start", "session_destroy", "session_id", "setcookie",
+                    "json_encode", "json_decode", "json_validate",
+                    "header", "http_response_code", "db_connect", "db_exec", "db_query", "db_last_insert_id",
+                    "file_exists", "is_file", "is_dir", "readfile",
+                    "is_null", "is_bool", "is_int", "is_float", "is_numeric", "is_string", "is_array", "is_object", "is_callable",
+                    "get_class", "function_exists", "class_exists", "method_exists", "property_exists",
+                    "call_user_func", "call_user_func_array", "define", "constant",
                 ];
                 let exists = self.functions.contains_key(&fn_name) || builtins.contains(&fn_name.as_str());
                 Ok(Some(Value::Bool(exists)))
@@ -2165,6 +3858,45 @@ impl Interpreter {
         None
     }
 
+    /// Cek visibilitas method/property terhadap class_stack saat ini.
+    fn check_visibility(&self, owner_class: &str, visibility: &Visibility) -> Result<(), String> {
+        let current = self.class_stack.last().map(|s| s.as_str());
+        match visibility {
+            Visibility::Public => Ok(()),
+            Visibility::Private => {
+                if current == Some(owner_class) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "[Runtime Error] Tidak dapat mengakses private member dari class '{}'",
+                        owner_class
+                    ))
+                }
+            }
+            Visibility::Protected => {
+                if let Some(cur) = current {
+                    if cur == owner_class {
+                        return Ok(());
+                    }
+                    let mut cursor = Some(cur.to_string());
+                    while let Some(cls) = cursor {
+                        if cls == owner_class {
+                            return Ok(());
+                        }
+                        let Some(def) = self.classes.get(&cls) else { break; };
+                        cursor = def.parent.clone();
+                    }
+                    Err(format!(
+                        "[Runtime Error] Tidak dapat mengakses protected member dari class '{}'",
+                        owner_class
+                    ))
+                } else {
+                    Err("[Runtime Error] Tidak dapat mengakses protected member di luar class".to_string())
+                }
+            }
+        }
+    }
+
     fn instantiate_class(&mut self, class_name: &str, args: Vec<Value>) -> Result<Value, String> {
         let chain = self.collect_inheritance_chain(class_name)?;
         let mut props = HashMap::new();
@@ -2214,6 +3946,14 @@ impl Interpreter {
                 )
             })?;
 
+        if method.is_abstract {
+            return Err(format!(
+                "[Fatal Error] Tidak dapat memanggil method abstract '{}::{}()'",
+                class_name, method_name
+            ));
+        }
+        self.check_visibility(&owner_class, &method.visibility)?;
+
         let mut local_scope = HashMap::new();
         local_scope.insert("this".to_string(), obj_val);
         self.bind_params(&method.params, &args, &mut local_scope)?;
@@ -2225,7 +3965,12 @@ impl Interpreter {
         self.scopes.pop();
 
         match exec_res? {
-            ControlFlow::Return(v) => Ok(v),
+            ControlFlow::Return(v) => {
+                if let Some(rt) = &method.return_type {
+                    self.validate_return_type(method_name, rt, &v)?;
+                }
+                Ok(v)
+            }
             ControlFlow::None => Ok(Value::Null),
             ControlFlow::Throw(exc) => {
                 self.pending_exception = Some(exc);
@@ -2253,6 +3998,14 @@ impl Interpreter {
                 )
             })?;
 
+        if method.is_abstract {
+            return Err(format!(
+                "[Fatal Error] Tidak dapat memanggil static method abstract '{}::{}()'",
+                class_name, method_name
+            ));
+        }
+        self.check_visibility(&owner_class, &method.visibility)?;
+
         let mut local_scope = HashMap::new();
         if let Ok(this_val) = self.get_var("this") {
             local_scope.insert("this".to_string(), this_val);
@@ -2266,7 +4019,12 @@ impl Interpreter {
         self.scopes.pop();
 
         match exec_res? {
-            ControlFlow::Return(v) => Ok(v),
+            ControlFlow::Return(v) => {
+                if let Some(rt) = &method.return_type {
+                    self.validate_return_type(method_name, rt, &v)?;
+                }
+                Ok(v)
+            }
             ControlFlow::None => Ok(Value::Null),
             ControlFlow::Throw(exc) => {
                 self.pending_exception = Some(exc);
@@ -2307,7 +4065,12 @@ impl Interpreter {
         self.scopes.pop();
 
         match exec_res? {
-            ControlFlow::Return(v) => Ok(v),
+            ControlFlow::Return(v) => {
+                if let Some(rt) = &method.return_type {
+                    self.validate_return_type(method_name, rt, &v)?;
+                }
+                Ok(v)
+            }
             ControlFlow::None => Ok(Value::Null),
             ControlFlow::Throw(exc) => {
                 self.pending_exception = Some(exc);
@@ -2642,7 +4405,7 @@ impl Interpreter {
         self.scopes.last_mut().expect("Scope stack kosong")
     }
 
-    fn get_var(&self, name: &str) -> Result<Value, String> {
+    pub fn get_var(&self, name: &str) -> Result<Value, String> {
         if self.is_global_bound(name)
             && let Some(global_scope) = self.scopes.first()
             && let Some(v) = global_scope.get(name)
@@ -2755,6 +4518,26 @@ impl Interpreter {
                 let obj_val = self.eval_expr(object)?;
                 match obj_val {
                     Value::Object(obj_rc) => {
+                        let borrowed = obj_rc.borrow();
+                        let def = self
+                            .classes
+                            .get(&borrowed.class_name)
+                            .ok_or_else(|| {
+                                format!(
+                                    "[Runtime Error] Class '{}' tidak ditemukan",
+                                    borrowed.class_name
+                                )
+                            })?;
+                        if let Some(pdecl) = def.properties.iter().find(|p| p.name == *member) {
+                            if pdecl.is_readonly {
+                                return Err(format!(
+                                    "[Runtime Error] Tidak dapat menginisialisasi properti readonly '{}::${}'",
+                                    borrowed.class_name, member
+                                ));
+                            }
+                            self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
+                        }
+                        drop(borrowed);
                         obj_rc.borrow_mut().properties.insert(member.clone(), value);
                         Ok(())
                     }
@@ -3039,15 +4822,146 @@ impl Interpreter {
                     None => Value::Null,
                 },
             };
+            self.validate_param_type(p, &val)?;
             scope.insert(p.name.clone(), val);
             idx += 1;
         }
         Ok(())
     }
 
+    /// Validasi tipe argumen terhadap TypeHint (mode coercive default).
+    fn validate_param_type(&self, p: &Param, val: &Value) -> Result<(), String> {
+        let Some(hint) = &p.type_hint else { return Ok(()) };
+        if matches!(hint, TypeHint::Mixed) { return Ok(()); }
+        if matches!(val, Value::Null) && matches!(hint, TypeHint::Nullable(_)) { return Ok(()); }
+        let ok = match hint {
+            TypeHint::Int => matches!(val, Value::Int(_)),
+            TypeHint::Float => matches!(val, Value::Int(_) | Value::Float(_)),
+            TypeHint::String => matches!(val, Value::String(_)),
+            TypeHint::Bool => matches!(val, Value::Bool(_)),
+            TypeHint::Array => matches!(val, Value::Array(_)),
+            TypeHint::Object => matches!(val, Value::Object(_)),
+            TypeHint::Callable => matches!(val, Value::UserFunction{..} | Value::Closure{..} | Value::ArrowFn{..} | Value::String(_)),
+            TypeHint::Void => false,
+            TypeHint::Never => false,
+            TypeHint::Self_ => false,
+            TypeHint::Static => false,
+            TypeHint::Class(c) => match val {
+                Value::Object(o) => o.borrow().class_name == *c,
+                _ => false,
+            },
+            TypeHint::Nullable(inner) => match val {
+                Value::Null => true,
+                _ => self.validate_param_type_ok(inner, val).is_ok(),
+            },
+            TypeHint::Union(parts) => parts.iter().any(|pt| self.validate_param_type_ok(pt, val).is_ok()),
+            TypeHint::Mixed => true,
+        };
+        if ok { Ok(()) } else {
+            Err(format!(
+                "[Runtime Error] Argumen '{}' harus bertipe {}, ditemukan {}",
+                p.name, Self::hint_to_radr_string(hint), Self::val_type_name(val)
+            ))
+        }
+    }
+
+    fn validate_param_type_ok(&self, hint: &TypeHint, val: &Value) -> Result<(), String> {
+        let ok = match hint {
+            TypeHint::Int => matches!(val, Value::Int(_)),
+            TypeHint::Float => matches!(val, Value::Int(_) | Value::Float(_)),
+            TypeHint::String => matches!(val, Value::String(_)),
+            TypeHint::Bool => matches!(val, Value::Bool(_)),
+            TypeHint::Array => matches!(val, Value::Array(_)),
+            TypeHint::Object => matches!(val, Value::Object(_)),
+            TypeHint::Callable => matches!(val, Value::UserFunction{..} | Value::Closure{..} | Value::ArrowFn{..} | Value::String(_)),
+            TypeHint::Void | TypeHint::Never | TypeHint::Self_ | TypeHint::Static => false,
+            TypeHint::Class(c) => match val {
+                Value::Object(o) => o.borrow().class_name == *c,
+                _ => false,
+            },
+            TypeHint::Nullable(_) => false,
+            TypeHint::Union(parts) => parts.iter().any(|pt| self.validate_param_type_ok(pt, val).is_ok()),
+            TypeHint::Mixed => true,
+        };
+        if ok { Ok(()) } else { Err("type mismatch".to_string()) }
+    }
+
+    fn validate_return_type(&self, method_name: &str, return_type: &TypeHint, val: &Value) -> Result<(), String> {
+        if matches!(return_type, TypeHint::Mixed) { return Ok(()); }
+        if matches!(val, Value::Null) && matches!(return_type, TypeHint::Nullable(_)) { return Ok(()); }
+        let ok = match return_type {
+            TypeHint::Int => matches!(val, Value::Int(_)),
+            TypeHint::Float => matches!(val, Value::Int(_) | Value::Float(_)),
+            TypeHint::String => matches!(val, Value::String(_)),
+            TypeHint::Bool => matches!(val, Value::Bool(_)),
+            TypeHint::Array => matches!(val, Value::Array(_)),
+            TypeHint::Object => matches!(val, Value::Object(_)),
+            TypeHint::Callable => matches!(val, Value::UserFunction{..} | Value::Closure{..} | Value::ArrowFn{..} | Value::String(_)),
+            TypeHint::Void => matches!(val, Value::Null),
+            TypeHint::Never => false,
+            TypeHint::Self_ | TypeHint::Static => false,
+            TypeHint::Class(c) => match val {
+                Value::Object(o) => o.borrow().class_name == *c,
+                _ => false,
+            },
+            TypeHint::Nullable(inner) => match val {
+                Value::Null => true,
+                _ => self.validate_param_type_ok(inner, val).is_ok(),
+            },
+            TypeHint::Union(parts) => parts.iter().any(|pt| self.validate_param_type_ok(pt, val).is_ok()),
+            TypeHint::Mixed => true,
+        };
+        if ok { Ok(()) } else {
+            Err(format!(
+                "[Runtime Error] Method '{}()' harus mengembalikan {}, ditemukan {}",
+                method_name, Self::hint_to_radr_string(return_type), Self::val_type_name(val)
+            ))
+        }
+    }
+
+    fn hint_to_radr_string(h: &TypeHint) -> String {
+        match h {
+            TypeHint::Int => "int".to_string(),
+            TypeHint::Float => "float".to_string(),
+            TypeHint::String => "string".to_string(),
+            TypeHint::Bool => "bool".to_string(),
+            TypeHint::Array => "array".to_string(),
+            TypeHint::Object => "object".to_string(),
+            TypeHint::Callable => "callable".to_string(),
+            TypeHint::Mixed => "mixed".to_string(),
+            TypeHint::Void => "void".to_string(),
+            TypeHint::Never => "never".to_string(),
+            TypeHint::Self_ => "self".to_string(),
+            TypeHint::Static => "static".to_string(),
+            TypeHint::Class(c) => c.clone(),
+            TypeHint::Nullable(inner) => format!("?{}", Self::hint_to_radr_string(inner)),
+            TypeHint::Union(parts) => {
+                let v: Vec<String> = parts.iter().map(Self::hint_to_radr_string).collect();
+                v.join("|")
+            }
+        }
+    }
+
+    fn val_type_name(v: &Value) -> String {
+        match v {
+            Value::Int(_) => "int".to_string(),
+            Value::Float(_) => "float".to_string(),
+            Value::String(_) => "string".to_string(),
+            Value::Bool(_) => "bool".to_string(),
+            Value::Null => "null".to_string(),
+            Value::Array(_) => "array".to_string(),
+            Value::Object(_) => "object".to_string(),
+            Value::UserFunction{..} => "function".to_string(),
+            Value::Closure{..} => "closure".to_string(),
+            Value::ArrowFn{..} => "arrow function".to_string(),
+            Value::EnumCase(_) => "enum".to_string(),
+            Value::DbConn(_) => "resource".to_string(),
+        }
+    }
+
     fn call_user_callable(&mut self, func_val: Value, args: Vec<Value>) -> Result<Value, String> {
         match func_val {
-            Value::UserFunction { params, body } => {
+            Value::UserFunction { params, body, return_type } => {
                 let mut local_scope = HashMap::new();
                 self.bind_params(&params, &args, &mut local_scope)?;
                 self.scopes.push(local_scope);
@@ -3057,7 +4971,12 @@ impl Interpreter {
                 self.scopes.pop();
 
                 match exec_res? {
-                    ControlFlow::Return(v) => Ok(v),
+                    ControlFlow::Return(v) => {
+                        if let Some(rt) = &return_type {
+                            self.validate_return_type("function", rt, &v)?;
+                        }
+                        Ok(v)
+                    }
                     ControlFlow::None => Ok(Value::Null),
                     ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
                     ControlFlow::Throw(err_val) => Err(format!(

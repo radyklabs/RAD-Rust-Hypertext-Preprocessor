@@ -1,0 +1,48 @@
+<?rshp
+// Phase 2 batch 2: sprintf, printf, number_format, parse_str, http_build_query.
+
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+check("sprintf basic", sprintf("%s has %d items", "bag", 3), "bag has 3 items");
+check("sprintf zero pad", sprintf("%05d", 42), "00042");
+check("sprintf width", sprintf("[%5d]", 42), "[   42]");
+check("sprintf precision", sprintf("%.2f", 3.14159), "3.14");
+check("sprintf default float", sprintf("%f", 1.5), "1.500000");
+check("sprintf hex", sprintf("%x", 255), "ff");
+check("sprintf hex upper", sprintf("%X", 255), "FF");
+check("sprintf percent", sprintf("100%%"), "100%");
+check("sprintf left align", sprintf("%-5s|", "ab"), "ab   |");
+check("printf return len", printf("%d-%s", 7, "ab"), 4);
+check("number_format default", number_format(1234567.891, 2), "1,234,567.89");
+check("number_format no sep", number_format(1234567.891, 2, ".", ""), "1234567.89");
+check("number_format zero dec", number_format(999.6), "1,000");
+check("number_format custom", number_format(42.5, 1, ",", "."), "42,5");
+
+$arr = [];
+parse_str("a=1&b=hello+world&c.x=5", $arr);
+check("parse_str plain", $arr["a"], "1");
+check("parse_str urldecode", $arr["b"], "hello world");
+check("parse_str dot to underscore", $arr["c_x"], "5");
+check("parse_str count", count($arr), 3);
+
+$nested = [];
+parse_str("u[]=a&u[]=b", $nested);
+check("parse_str nested count", count($nested["u"]), 2);
+check("parse_str nested val", $nested["u"][1], "b");
+
+check("http_build_query", http_build_query(["a" => "x y", "b" => 1]), "a=x+y&b=1");
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

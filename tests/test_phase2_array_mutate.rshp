@@ -1,0 +1,80 @@
+<?rshp
+// Phase 2 batch 3: array mutation builtins (in-place write-back).
+
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+$a = [1, 2];
+$n = array_push($a, 3, 4);
+check("array_push ret", $n, 4);
+check("array_push vals", $a, [1, 2, 3, 4]);
+
+$b = [1, 2, 3];
+$p = array_pop($b);
+check("array_pop ret", $p, 3);
+check("array_pop vals", $b, [1, 2]);
+$e = [];
+check("array_pop empty", array_pop($e), null);
+
+$c = [10, 20, 30];
+$s = array_shift($c);
+check("array_shift ret", $s, 10);
+check("array_shift vals", $c, [20, 30]);
+
+$m = [0 => "a", "k" => "b", 5 => "c"];
+array_shift($m);
+check("array_shift keeps string key", $m["k"], "b");
+check("array_shift renumbers numeric", $m[0], "c");
+check("array_shift count", count($m), 2);
+
+$d = [2, 3];
+$u = array_unshift($d, 1);
+check("array_unshift ret", $u, 3);
+check("array_unshift vals", $d, [1, 2, 3]);
+
+$f = [0 => "a", "k" => "b"];
+array_unshift($f, "x");
+check("array_unshift mixed first", $f[0], "x");
+check("array_unshift mixed renum", $f[1], "a");
+check("array_unshift mixed str key", $f["k"], "b");
+
+$g = [3, 1, 2];
+sort($g);
+check("sort asc", $g, [1, 2, 3]);
+$h = ["10", "9"];
+sort($h);
+check("sort numeric strings", $h, ["9", "10"]);
+$i = [3, 1, 2];
+rsort($i);
+check("rsort desc", $i, [3, 2, 1]);
+
+$j = ["b" => 2, "a" => 1];
+asort($j);
+check("asort keeps keys a", $j["a"], 1);
+check("asort keeps keys b", $j["b"], 2);
+
+$k = ["b" => 2, "a" => 1];
+ksort($k);
+check("ksort key a", $k["a"], 1);
+check("ksort key b", $k["b"], 2);
+
+$l = [3, 1, 2];
+$cmp = function ($x, $y) {
+    return $y - $x;
+};
+usort($l, $cmp);
+check("usort custom cmp", $l, [3, 2, 1]);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

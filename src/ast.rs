@@ -23,6 +23,7 @@ pub enum Stmt {
         name: String,
         params: Vec<Param>,
         body: Vec<Stmt>,
+        return_type: Option<TypeHint>,
     },
     For {
         init: Vec<Expr>,
@@ -51,6 +52,9 @@ pub enum Stmt {
         name: String,
         parent: Option<String>,
         interfaces: Vec<String>,
+        is_abstract: bool,
+        is_final: bool,
+        is_readonly: bool,
         traits: Vec<String>,
         properties: Vec<PropertyDecl>,
         constants: Vec<(String, Expr)>,
@@ -81,11 +85,76 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeHint {
+    Int,
+    Float,
+    String,
+    Bool,
+    Array,
+    Object,
+    Callable,
+    Mixed,
+    Void,
+    Never,
+    Self_,
+    Static,
+    #[allow(dead_code)]
+    Class(String),
+    Nullable(Box<TypeHint>),
+    Union(Vec<TypeHint>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyDecl {
+    pub name: String,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub is_readonly: bool,
+    pub type_hint: Option<TypeHint>,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodDecl {
+    pub name: String,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub is_readonly: bool,
+    pub type_hint: Option<TypeHint>,
+    pub return_type: Option<TypeHint>,
+    pub params: Vec<Param>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodSignature {
+    pub name: String,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub type_hint: Option<TypeHint>,
+    pub return_type: Option<TypeHint>,
+    pub params: Vec<Param>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: String,
+    pub type_hint: Option<TypeHint>,
     pub default: Option<Expr>,
     pub variadic: bool,
+    pub is_by_ref: bool,
 }
+
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayPatternEntry {
@@ -100,27 +169,6 @@ pub struct SwitchCase {
     pub body: Vec<Stmt>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct PropertyDecl {
-    pub name: String,
-    pub is_static: bool,
-    pub default: Option<Expr>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MethodDecl {
-    pub name: String,
-    pub is_static: bool,
-    pub params: Vec<Param>,
-    pub body: Vec<Stmt>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct MethodSignature {
-    pub name: String,
-    pub is_static: bool,
-    pub params: Vec<Param>,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumCaseDecl {
@@ -263,6 +311,12 @@ pub enum Expr {
     New {
         class_name: String,
         args: Vec<Expr>,
+    },
+    AnonymousClass {
+        parent: Option<String>,
+        interfaces: Vec<String>,
+        properties: Vec<PropertyDecl>,
+        methods: Vec<MethodDecl>,
     },
     MemberAccess {
         object: Box<Expr>,
