@@ -57,6 +57,21 @@ namespace {
     check("__NAMESPACE__ global after blocks", __NAMESPACE__, "");
 }
 
+// --- FQN catch ---
+namespace {
+    $caught = "";
+    try {
+        throw new \App\Models\User("Z");
+    } catch (\App\Models\User $e) {
+        $caught = $e->name;
+    }
+    check("FQN catch", $caught, "Z");
+
+    // spl_autoload_register
+    $ok = spl_autoload_register(function($name) { return null; });
+    check("spl_autoload_register returns true", $ok, true);
+}
+
 if ($fail === 0) {
     echo "ALL PASS\n";
 } else {

@@ -976,9 +976,9 @@ impl Parser {
         let mut catches = Vec::new();
         while self.match_kind(&TokenKind::Catch) {
             self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'catch'")?;
-            let mut types = vec![self.expect_identifier("Diharapkan nama class Exception")?];
+            let mut types = vec![self.parse_qualified_name_any("Diharapkan nama class Exception")?];
             while self.match_kind(&TokenKind::Pipe) {
-                types.push(self.expect_identifier("Diharapkan nama class Exception setelah '|'")?);
+                types.push(self.parse_qualified_name_any("Diharapkan nama class Exception setelah '|'")?);
             }
 
             let var_name = if matches!(self.peek().kind, TokenKind::Variable(_)) {

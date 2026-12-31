@@ -89,7 +89,6 @@ pub struct Interpreter {
     use_aliases: HashMap<String, String>,
     use_function_aliases: HashMap<String, String>,
     use_const_aliases: HashMap<String, String>,
-    #[allow(dead_code)] // ponytail: spl_autoload_register not wired yet
     autoloaders: Vec<Value>,
 }
 
@@ -3919,10 +3918,23 @@ impl Interpreter {
                 let exists = self.functions.contains_key(&fn_name) || builtins.contains(&fn_name.as_str());
                 Ok(Some(Value::Bool(exists)))
             }
+            "spl_autoload_register" => {
+                let cb = args.first().cloned().ok_or_else(|| {
+                    "[Runtime Error] spl_autoload_register() membutuhkan 1 argumen".to_string()
+                })?;
+                self.autoloaders.push(cb);
+                Ok(Some(Value::Bool(true)))
+            }
             "class_exists" => {
                 let cls_name = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let resolved = self.resolve_class_name(&cls_name);
-                Ok(Some(Value::Bool(self.classes.contains_key(&resolved) || self.classes.contains_key(&cls_name))))
+                let mut exists = self.classes.contains_key(&resolved) || self.classes.contains_key(&cls_name);
+                if !exists {
+                    // ponytail: always autoloads (PHP default true); upgrade $autoload param
+                    let _ = self.try_autoload(&resolved);
+                    exists = self.classes.contains_key(&resolved) || self.classes.contains_key(&cls_name);
+                }
+                Ok(Some(Value::Bool(exists)))
             }
             "method_exists" => {
                 if args.len() < 2 {
@@ -4021,6 +4033,21 @@ impl Interpreter {
 
     fn resolve_class_name(&self, name: &str) -> String {
         self.resolve_name(name, &self.use_aliases)
+    }
+
+    fn try_autoload(&mut self, class_name: &str) -> Result<bool, String> {
+        let loaders = self.autoloaders.clone();
+        for loader in loaders {
+            self.invoke_callable(loader, vec![Value::String(class_name.to_string())])?;
+            if self.classes.contains_key(class_name)
+                || self.interfaces.contains_key(class_name)
+                || self.traits.contains_key(class_name)
+                || self.enums.contains_key(class_name)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn qualify_decl_name(&self, name: &str) -> String {
@@ -4181,6 +4208,9 @@ impl Interpreter {
     }
 
     fn instantiate_class(&mut self, class_name: &str, args: Vec<Value>) -> Result<Value, String> {
+        if !self.classes.contains_key(class_name) {
+            self.try_autoload(class_name)?;
+        }
         let chain = self.collect_inheritance_chain(class_name)?;
         let mut props = HashMap::new();
 
@@ -4288,6 +4318,9 @@ impl Interpreter {
         method_name: &str,
         args: Vec<Value>,
     ) -> Result<Value, String> {
+        if !self.classes.contains_key(class_name) {
+            self.try_autoload(class_name)?;
+        }
         let found = self.find_method_in_hierarchy(class_name, method_name);
         let (owner_class, method) = match found {
             Some(x) => x,
@@ -4571,10 +4604,10 @@ impl Interpreter {
             Value::Object(obj_rc) => obj_rc.borrow().class_name.clone(),
             _ => return false,
         };
-
+        let resolved_expected: Vec<String> = expected_types.iter().map(|t| self.resolve_class_name(t)).collect();
         let mut cursor = Some(actual_class);
         while let Some(curr) = cursor {
-            if expected_types.iter().any(|t| t == &curr) {
+            if expected_types.iter().any(|t| t == &curr) || resolved_expected.iter().any(|t| t == &curr) {
                 return true;
             }
             cursor = self.classes.get(&curr).and_then(|d| d.parent.clone());
