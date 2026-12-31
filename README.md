@@ -67,7 +67,7 @@ Source Code (.rshp)
 ### Prerequisites
 
 - [Rust toolchain](https://rustup.rs/) 1.85+ (edition 2024)
-- Windows 10/11 (primary target; WebView2 bundled for desktop mode)
+- Windows 10/11 (WebView2) or macOS (WKWebView) for desktop mode; Linux supported for CLI/server
 
 ### Installation
 
