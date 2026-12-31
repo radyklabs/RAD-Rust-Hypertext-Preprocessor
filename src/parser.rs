@@ -1,7 +1,7 @@
 use crate::ast::{
     ArrayEntry, ArrayPatternEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
     IncludeKind, Literal, MatchArm, MethodDecl, MethodSignature, Param, PropertyDecl, Stmt,
-    SwitchCase, TypeHint, UnaryOp, Visibility,
+    SwitchCase, TypeHint, UnaryOp, UseImport, Visibility,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -66,6 +66,8 @@ impl Parser {
             TokenKind::Interface => self.parse_interface(),
             TokenKind::Trait => self.parse_trait(),
             TokenKind::Enum => self.parse_enum(),
+            TokenKind::Namespace => self.parse_namespace(),
+            TokenKind::Use => self.parse_use(),
             TokenKind::Try => self.parse_try_catch(),
             TokenKind::Throw => self.parse_throw(),
             _ => {
@@ -256,6 +258,115 @@ impl Parser {
         Ok(Stmt::Unset(targets))
     }
 
+    fn parse_namespace(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'namespace'
+        // namespace { ... }  (global/brace form)
+        if self.check(&TokenKind::LBrace) {
+            let body = self.parse_block()?;
+            return Ok(Stmt::Namespace { name: None, body: Some(body) });
+        }
+        let name = self.parse_qualified_name_any("Diharapkan nama namespace")?;
+        if self.match_kind(&TokenKind::Semicolon) {
+            // statement form: namespace A\B; (berlaku sampai EOF)
+            return Ok(Stmt::Namespace { name: Some(name), body: None });
+        }
+        // brace form: namespace A\B { ... }
+        let body = self.parse_block()?;
+        Ok(Stmt::Namespace { name: Some(name), body: Some(body) })
+    }
+
+    fn parse_use(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'use'
+        let kind = if self.match_kind(&TokenKind::Function) {
+            1
+        } else if self.match_kind(&TokenKind::Const) {
+            2
+        } else {
+            0
+        };
+
+        // Parse first name, detecting group `Prefix\{ ... }`
+        let mut leading_bs = false;
+        if self.match_kind(&TokenKind::Backslash) { leading_bs = true; }
+        let mut path = self.expect_name_or_keyword("Diharapkan nama import")?;
+        if leading_bs { path = format!("\\{}", path); }
+        loop {
+            if self.check(&TokenKind::Backslash) {
+                // peek ahead: group?
+                if self.pos + 1 < self.tokens.len() && matches!(self.tokens[self.pos + 1].kind, TokenKind::LBrace) {
+                    self.advance(); // consume '\'
+                    self.advance(); // consume '{'
+                    let imports = self.parse_use_group(&path, kind)?;
+                    self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah deklarasi use")?;
+                    return Ok(match kind {
+                        1 => Stmt::UseFunction { imports },
+                        2 => Stmt::UseConst { imports },
+                        _ => Stmt::Use { imports },
+                    });
+                }
+                self.advance(); // consume '\'
+                let seg = self.expect_name_or_keyword("Diharapkan identifier setelah '\\\\'")?;
+                path.push('\\');
+                path.push_str(&seg);
+                continue;
+            }
+            break;
+        }
+
+        let mut imports = Vec::new();
+        let alias = if self.match_kind(&TokenKind::As) {
+            Some(self.expect_identifier("Diharapkan alias setelah 'as'")?)
+        } else {
+            None
+        };
+        imports.push(UseImport { path, alias });
+        while self.match_kind(&TokenKind::Comma) {
+            let p = self.parse_qualified_name_any("Diharapkan nama import")?;
+            let a = if self.match_kind(&TokenKind::As) {
+                Some(self.expect_identifier("Diharapkan alias setelah 'as'")?)
+            } else {
+                None
+            };
+            imports.push(UseImport { path: p, alias: a });
+        }
+        self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah deklarasi use")?;
+        Ok(match kind {
+            1 => Stmt::UseFunction { imports },
+            2 => Stmt::UseConst { imports },
+            _ => Stmt::Use { imports },
+        })
+    }
+
+
+    fn parse_use_group(&mut self, prefix: &str, kind: u8) -> Result<Vec<UseImport>, String> {
+        let mut imports = Vec::new();
+        if !self.check(&TokenKind::RBrace) {
+            loop {
+                let mut inner_kind = kind;
+                if kind == 0 {
+                    if self.match_kind(&TokenKind::Function) { inner_kind = 1; }
+                    else if self.match_kind(&TokenKind::Const) { inner_kind = 2; }
+                }
+                let name = self.parse_qualified_name_any("Diharapkan nama import dalam group")?;
+                let alias = if self.match_kind(&TokenKind::As) {
+                    Some(self.expect_identifier("Diharapkan alias setelah 'as'")?)
+                } else {
+                    None
+                };
+                // prefix is like "App\Http" (no trailing sep); inner is "Request"
+                let path = format!("{}\\{}", prefix.trim_start_matches('\\'), name.trim_start_matches('\\'));
+                let path = if prefix.starts_with('\\') { format!("\\{}", path) } else { path };
+                // inner_kind currently unused (group mixed kinds rare) — keep simple
+                let _ = inner_kind;
+                imports.push(UseImport { path, alias });
+                if !self.match_kind(&TokenKind::Comma) { break; }
+            }
+        }
+        self.expect(&TokenKind::RBrace, "Diharapkan '}' penutup group use")?;
+        Ok(imports)
+    }
+
+
     fn parse_declare(&mut self) -> Result<Stmt, String> {
         self.advance(); // lewati 'declare'
         self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'declare'")?;
@@ -345,10 +456,56 @@ impl Parser {
         Ok(Stmt::Function { name, params, body, return_type })
     }
 
+    /// Baca nama terqualifikasi: `Foo`, `Foo\Bar`, atau `\Foo\Bar` (leading \ disimpan sebagai prefix).
+    fn parse_qualified_name(&mut self, msg: &str) -> Result<String, String> {
+        let mut name = String::new();
+        if self.match_kind(&TokenKind::Backslash) {
+            name.push('\\');
+        }
+        name.push_str(&self.expect_identifier(msg)?);
+        while self.match_kind(&TokenKind::Backslash) {
+            name.push('\\');
+            name.push_str(&self.expect_identifier("Diharapkan identifier setelah '\\\\'")?);
+        }
+        Ok(name)
+    }
+
+    /// Seperti expect_identifier tapi menerima keyword yang valid sebagai nama type.
+    fn expect_name_or_keyword(&mut self, msg: &str) -> Result<String, String> {
+        let tok = self.peek().clone();
+        let name = match tok.kind {
+            TokenKind::Identifier(ref s) => s.clone(),
+            TokenKind::SelfType => "self".to_string(),
+            TokenKind::Static => "static".to_string(),
+            TokenKind::Namespace => "namespace".to_string(),
+            _ => {
+                return Err(format!(
+                    "[Parser Error] Baris {}: {} (ditemukan {:?})",
+                    tok.line, msg, tok.kind
+                ))
+            }
+        };
+        self.advance();
+        Ok(name)
+    }
+
+    fn parse_qualified_name_any(&mut self, msg: &str) -> Result<String, String> {
+        let mut name = String::new();
+        if self.match_kind(&TokenKind::Backslash) {
+            name.push('\\');
+        }
+        name.push_str(&self.expect_name_or_keyword(msg)?);
+        while self.match_kind(&TokenKind::Backslash) {
+            name.push('\\');
+            name.push_str(&self.expect_name_or_keyword("Diharapkan identifier setelah '\\\\'")?);
+        }
+        Ok(name)
+    }
+
     fn parse_identifier_list(&mut self) -> Result<Vec<String>, String> {
-        let mut items = vec![self.expect_identifier("Diharapkan nama identifier")?];
+        let mut items = vec![self.parse_qualified_name("Diharapkan nama identifier")?];
         while self.match_kind(&TokenKind::Comma) {
-            items.push(self.expect_identifier("Diharapkan nama identifier setelah ','")?);
+            items.push(self.parse_qualified_name("Diharapkan nama identifier setelah ','")?);
         }
         Ok(items)
     }
@@ -819,9 +976,9 @@ impl Parser {
         let mut catches = Vec::new();
         while self.match_kind(&TokenKind::Catch) {
             self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'catch'")?;
-            let mut types = vec![self.expect_identifier("Diharapkan nama class Exception")?];
+            let mut types = vec![self.parse_qualified_name_any("Diharapkan nama class Exception")?];
             while self.match_kind(&TokenKind::Pipe) {
-                types.push(self.expect_identifier("Diharapkan nama class Exception setelah '|'")?);
+                types.push(self.parse_qualified_name_any("Diharapkan nama class Exception setelah '|'")?);
             }
 
             let var_name = if matches!(self.peek().kind, TokenKind::Variable(_)) {
@@ -1375,7 +1532,7 @@ impl Parser {
             } else if self.match_kind(&TokenKind::GtEq) {
                 BinaryOp::GtEq
             } else if self.match_kind(&TokenKind::Instanceof) {
-                let class_name = self.expect_identifier("Diharapkan nama class setelah 'instanceof'")?;
+                let class_name = self.parse_qualified_name_any("Diharapkan nama class setelah 'instanceof'")?;
                 return Ok(Expr::Instanceof {
                     object: Box::new(expr),
                     class_name,
@@ -1701,7 +1858,7 @@ impl Parser {
                     })
                 } else {
                     let class_name =
-                        self.expect_identifier("Diharapkan nama class setelah 'new'")?;
+                        self.parse_qualified_name_any("Diharapkan nama class setelah 'new'")?;
                     let args = if self.match_kind(&TokenKind::LParen) {
                         self.parse_call_args()?
                     } else {
@@ -1710,7 +1867,44 @@ impl Parser {
                     Ok(Expr::New { class_name, args })
                 }
             }
+            TokenKind::Backslash => {
+                // Fully-qualified name: \Foo\Bar::m() or new \Foo\Bar
+                let name = self.parse_qualified_name_any("Diharapkan nama setelah '\\'")?;
+                // prepend backslash marker (parse_qualified_name_any already did it via leading)
+                if self.match_kind(&TokenKind::DoubleColon) {
+                    if matches!(self.peek().kind, TokenKind::Variable(_)) {
+                        let prop_name =
+                            self.expect_variable("Diharapkan nama properti statis setelah '::'")?;
+                        Ok(Expr::StaticAccess {
+                            class_name: name,
+                            member: prop_name,
+                        })
+                    } else {
+                        let member_name =
+                            self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
+                        if self.match_kind(&TokenKind::LParen) {
+                            let args = self.parse_call_args()?;
+                            Ok(Expr::StaticCall {
+                                class_name: name,
+                                method: member_name,
+                                args,
+                            })
+                        } else {
+                            Ok(Expr::StaticAccess {
+                                class_name: name,
+                                member: member_name,
+                            })
+                        }
+                    }
+                } else if self.match_kind(&TokenKind::LParen) {
+                    let args = self.parse_call_args()?;
+                    Ok(Expr::Call { callee: name, args })
+                } else {
+                    Ok(Expr::ConstantAccess(name))
+                }
+            }
             TokenKind::Identifier(name) => {
+                let line = self.peek().line;
                 self.advance();
                 if self.match_kind(&TokenKind::DoubleColon) {
                     if matches!(self.peek().kind, TokenKind::Variable(_)) {
@@ -1740,6 +1934,8 @@ impl Parser {
                 } else if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
                     Ok(Expr::Call { callee: name, args })
+                } else if name == "__LINE__" {
+                    Ok(Expr::Literal(Literal::Int(line as i64)))
                 } else {
                     Ok(Expr::ConstantAccess(name))
                 }

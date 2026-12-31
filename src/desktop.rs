@@ -3,8 +3,9 @@ use crate::server;
 use std::fs;
 use std::path::Path;
 use tao::dpi::LogicalSize;
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::event::{ElementState, Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::keyboard::{Key, ModifiersState};
 use tao::window::{Fullscreen, Icon, Theme, WindowBuilder};
 use wry::WebViewBuilder;
 
@@ -121,6 +122,7 @@ pub fn launch_desktop(cfg: &DesktopConfig) -> Result<(), String> {
 
     let mut webview_opt = Some(webview);
     let mut window_opt = Some(window);
+    let mut modifiers = ModifiersState::empty();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -158,6 +160,29 @@ pub fn launch_desktop(cfg: &DesktopConfig) -> Result<(), String> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                webview_opt.take();
+                window_opt.take();
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::WindowEvent {
+                event: WindowEvent::ModifiersChanged(m),
+                ..
+            } => {
+                modifiers = m;
+            }
+            Event::WindowEvent {
+                event:
+                    WindowEvent::KeyboardInput {
+                        event:
+                            tao::event::KeyEvent {
+                                logical_key: Key::Character(ch),
+                                state: ElementState::Pressed,
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            } if modifiers.super_key() && ch.eq_ignore_ascii_case("q") => {
                 webview_opt.take();
                 window_opt.take();
                 *control_flow = ControlFlow::Exit;

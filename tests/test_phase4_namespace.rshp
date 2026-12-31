@@ -1,0 +1,113 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+// --- namespace + qualified class ---
+namespace App\Models {
+    class User {
+        public string $name;
+        public function __construct(string $n) { $this->name = $n; }
+        public function greet() { return "hi " . $this->name; }
+    }
+    function answer() { return 42; }
+    const VER = 1;
+}
+
+namespace App\Controllers {
+    use App\Models\User;
+    use App\Models\User as U;
+    $u = new User("A");
+    check("use import new", $u->greet(), "hi A");
+    $u2 = new U("B");
+    check("use alias new", $u2->name, "B");
+    check("instanceof imported", $u instanceof User, true);
+}
+
+namespace {
+    // global namespace
+    $u = new \App\Models\User("G");
+    check("FQN new from global", $u->greet(), "hi G");
+    check("FQN instanceof", $u instanceof \App\Models\User, true);
+
+    // magic constants
+    check("__NAMESPACE__ global", __NAMESPACE__, "");
+
+    // group use
+    // (group tested via statement-form below)
+}
+
+// group use statement form
+namespace App\Svc {
+    class A { public static function v() { return "A"; } }
+    class B { public static function v() { return "B"; } }
+}
+
+namespace {
+    use App\Svc\{A, B as Bee};
+    check("group use A", A::v(), "A");
+    check("group use alias B", Bee::v(), "B");
+    check("__NAMESPACE__ global after blocks", __NAMESPACE__, "");
+}
+
+// --- FQN catch ---
+namespace {
+    $caught = "";
+    try {
+        throw new \App\Models\User("Z");
+    } catch (\App\Models\User $e) {
+        $caught = $e->name;
+    }
+    check("FQN catch", $caught, "Z");
+
+    // spl_autoload_register
+    $ok = spl_autoload_register(function($name) { return null; });
+    check("spl_autoload_register returns true", $ok, true);
+
+    // default file autoload (PSR-4-ish): Autoload\Demo -> Autoload/Demo.rshp
+    spl_autoload_register();
+    check("file autoload", \Autoload\Demo::hi(), "demo");
+}
+
+// --- use function/const + __FUNCTION__/__METHOD__ ---
+namespace N2 {
+    function add($a, $b) { return $a + $b; }
+    const K = 7;
+    class C {
+        public function who() { return __METHOD__; }
+        public static function fnn() { return __FUNCTION__; }
+    }
+}
+namespace N2 {
+    check("ns unqualified fn", add(1, 2), 3);
+    check("ns unqualified const", K, 7);
+}
+namespace {
+    use function N2\add as plus;
+    use const N2\K as KK;
+    use N2\C;
+    check("use function alias", plus(2, 3), 5);
+    check("use const alias", KK, 7);
+    check("__METHOD__", (new C())->who(), "N2\\C::who");
+    check("__FUNCTION__", C::fnn(), "fnn");
+}
+
+// --- __LINE__ ---
+namespace {
+    $line = __LINE__;
+    check("__LINE__ is int", is_int($line), true);
+    check("__LINE__ > 0", $line > 0, true);
+}
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

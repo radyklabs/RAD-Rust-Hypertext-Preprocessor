@@ -84,6 +84,13 @@ pub struct Interpreter {
     pub session_data: HashMap<String, HashMap<String, Value>>,
     pub session_id: Option<String>,
     pub session_started: bool,
+    // Phase 4: namespace resolution
+    current_namespace: Option<String>,
+    use_aliases: HashMap<String, String>,
+    use_function_aliases: HashMap<String, String>,
+    use_const_aliases: HashMap<String, String>,
+    autoloaders: Vec<Value>,
+    function_stack: Vec<String>,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -453,6 +460,12 @@ impl Interpreter {
             session_data: HashMap::new(),
             session_id: None,
             session_started: false,
+            current_namespace: None,
+            use_aliases: HashMap::new(),
+            use_function_aliases: HashMap::new(),
+            use_const_aliases: HashMap::new(),
+            autoloaders: Vec::new(),
+            function_stack: Vec::new(),
         };
         // Predefined constants (values from php-src)
         interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
@@ -623,6 +636,48 @@ impl Interpreter {
             }
             Stmt::DeclareStrict(enabled) => {
                 self.strict_types = *enabled;
+                Ok(ControlFlow::None)
+            }
+            Stmt::Namespace { name, body } => {
+                let prev = self.current_namespace.clone();
+                let new_ns = name.as_ref().map(|n| n.trim_start_matches('\\').to_string());
+                self.current_namespace = new_ns;
+                if let Some(stmts) = body {
+                    let res = self.execute_block(stmts);
+                    self.current_namespace = prev;
+                    return res;
+                }
+                // statement form: namespace persists to EOF (file scope restored by include)
+                Ok(ControlFlow::None)
+            }
+            Stmt::Use { imports } => {
+                for imp in imports {
+                    let full = imp.path.trim_start_matches('\\').to_string();
+                    let alias = imp.alias.clone().unwrap_or_else(|| {
+                        full.rsplit('\\').next().unwrap_or(&full).to_string()
+                    });
+                    self.use_aliases.insert(alias, full);
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::UseFunction { imports } => {
+                for imp in imports {
+                    let full = imp.path.trim_start_matches('\\').to_string();
+                    let alias = imp.alias.clone().unwrap_or_else(|| {
+                        full.rsplit('\\').next().unwrap_or(&full).to_string()
+                    });
+                    self.use_function_aliases.insert(alias, full);
+                }
+                Ok(ControlFlow::None)
+            }
+            Stmt::UseConst { imports } => {
+                for imp in imports {
+                    let full = imp.path.trim_start_matches('\\').to_string();
+                    let alias = imp.alias.clone().unwrap_or_else(|| {
+                        full.rsplit('\\').next().unwrap_or(&full).to_string()
+                    });
+                    self.use_const_aliases.insert(alias, full);
+                }
                 Ok(ControlFlow::None)
             }
             Stmt::Echo(exprs) => {
@@ -847,7 +902,8 @@ impl Interpreter {
             }
             Stmt::Const { name, value } => {
                 let val = self.eval_expr(value)?;
-                self.global_constants.insert(name.clone(), val);
+                let name = self.qualify_decl_name(name);
+                self.global_constants.insert(name, val);
                 Ok(ControlFlow::None)
             }
             Stmt::Global(names) => {
@@ -902,6 +958,7 @@ impl Interpreter {
                 Ok(ControlFlow::None)
             }
             Stmt::Function { name, params, body, return_type } => {
+                let name = self.qualify_decl_name(name);
                 self.functions.insert(
                     name.clone(),
                     Value::UserFunction {
@@ -927,6 +984,7 @@ impl Interpreter {
                 Ok(ControlFlow::Return(val))
             }
             Stmt::InterfaceDecl { name, methods } => {
+                let name = self.qualify_decl_name(name);
                 self.interfaces.insert(
                     name.clone(),
                     InterfaceDef {
@@ -940,6 +998,7 @@ impl Interpreter {
                 properties,
                 methods,
             } => {
+                let name = self.qualify_decl_name(name);
                 self.traits.insert(
                     name.clone(),
                     TraitDef {
@@ -961,11 +1020,15 @@ impl Interpreter {
                 constants,
                 methods,
             } => {
+                let name = self.qualify_decl_name(name);
+                let parent = parent.as_ref().map(|p| self.resolve_class_name(p));
+                let interfaces: Vec<String> = interfaces.iter().map(|i| self.resolve_class_name(i)).collect();
+                let traits: Vec<String> = traits.iter().map(|t| self.resolve_class_name(t)).collect();
                 let mut merged_props = Vec::new();
                 let mut method_map = HashMap::new();
 
                 for trait_name in traits {
-                    let t_def = self.traits.get(trait_name).cloned().ok_or_else(|| {
+                    let t_def = self.traits.get(trait_name.as_str()).cloned().ok_or_else(|| {
                         format!("[Fatal Error] Trait '{}' tidak ditemukan", trait_name)
                     })?;
                     merged_props.extend(t_def.properties);
@@ -1029,7 +1092,7 @@ impl Interpreter {
                     },
                 );
 
-                self.validate_interfaces(name, interfaces)?;
+                self.validate_interfaces(&name, &interfaces)?;
                 // final class tidak boleh diturunkan
                 #[allow(clippy::collapsible_if)]
                 if let Some(parent_name) = &parent {
@@ -1051,6 +1114,8 @@ impl Interpreter {
                 cases,
                 methods,
             } => {
+                let name = self.qualify_decl_name(name);
+                let interfaces: Vec<String> = interfaces.iter().map(|i| self.resolve_class_name(i)).collect();
                 let mut eval_cases = Vec::new();
                 for c in cases {
                     let val_opt = match (&backed_type, &c.value) {
@@ -1096,7 +1161,7 @@ impl Interpreter {
                 }
 
                 for iface_name in interfaces {
-                    let iface = self.interfaces.get(iface_name).cloned().ok_or_else(|| {
+                    let iface = self.interfaces.get(iface_name.as_str()).cloned().ok_or_else(|| {
                         format!("[Fatal Error] Interface '{}' tidak ditemukan", iface_name)
                     })?;
                     for sig in &iface.methods {
@@ -1282,11 +1347,31 @@ impl Interpreter {
                 self.invoke_callable(callable, eval_args)
             }
             Expr::Spread(inner) => self.eval_expr(inner),
-            Expr::ConstantAccess(name) => self
-                .global_constants
-                .get(name)
-                .cloned()
-                .ok_or_else(|| format!("[Runtime Error] Konstanta '{}' belum didefinisikan", name)),
+            Expr::ConstantAccess(name) => {
+                // Magic constants
+                let magic = match name.as_str() {
+                    "__NAMESPACE__" => Some(Value::String(self.current_namespace.clone().unwrap_or_default())),
+                    "__FILE__" => Some(Value::String(self.current_file.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
+                    "__DIR__" => Some(Value::String(self.current_file.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
+                    "__LINE__" => Some(Value::Int(0)), // ponytail: line not tracked in AST; upgrade to carry spans
+                    "__FUNCTION__" => Some(Value::String(self.function_stack.last().cloned().unwrap_or_default())),
+                    "__METHOD__" => Some(Value::String({
+                        let f = self.function_stack.last().cloned().unwrap_or_default();
+                        let c = self.class_stack.last().cloned().unwrap_or_default();
+                        if !c.is_empty() && !f.is_empty() { format!("{}::{}", c, f) } else { f }
+                    })),
+                    "__CLASS__" => Some(Value::String(self.class_stack.last().cloned().unwrap_or_default())),
+                    _ => None,
+                };
+                if let Some(v) = magic { return Ok(v); }
+                let resolved = self.resolve_const_name(name);
+                self
+                    .global_constants
+                    .get(&resolved)
+                    .or_else(|| self.global_constants.get(name))
+                    .cloned()
+                    .ok_or_else(|| format!("[Runtime Error] Konstanta '{}' belum didefinisikan", name))
+            }
             Expr::ArrayDestructure { targets, value } => {
                 let src = self.eval_expr(value)?;
                 let arr = match src {
@@ -1331,7 +1416,8 @@ impl Interpreter {
                 for a in args {
                     self.push_args(a, &mut eval_args)?;
                 }
-                self.instantiate_class(class_name, eval_args)
+                let class_name = self.resolve_class_name(class_name);
+                self.instantiate_class(&class_name, eval_args)
             }
             Expr::AnonymousClass { parent, interfaces, properties, methods } => {
                 let mut props = HashMap::new();
@@ -1723,75 +1809,7 @@ impl Interpreter {
     }
 
     fn eval_include(&mut self, kind: IncludeKind, raw_path: &str) -> Result<Value, String> {
-        let candidate = Path::new(raw_path);
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else if let Some(ref cur) = self.current_file {
-            if let Some(parent) = cur.parent() {
-                parent.join(candidate)
-            } else {
-                candidate.to_path_buf()
-            }
-        } else {
-            candidate.to_path_buf()
-        };
-
-        let is_required = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
-        let is_once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
-
-        let canon = match fs::canonicalize(&resolved) {
-            Ok(p) => p,
-            Err(_) => {
-                if is_required {
-                    return Err(format!(
-                        "[Fatal Error] require(): Gagal membuka file '{}'",
-                        resolved.display()
-                    ));
-                } else {
-                    eprintln!(
-                        "[Warning] include(): Gagal membuka file '{}'",
-                        resolved.display()
-                    );
-                    return Ok(Value::Bool(false));
-                }
-            }
-        };
-
-        if is_once && self.included_files.contains(&canon) {
-            return Ok(Value::Bool(true));
-        }
-
-        let source = fs::read_to_string(&canon).map_err(|e| {
-            format!(
-                "[Runtime Error] Gagal membaca '{}': {}",
-                canon.display(),
-                e
-            )
-        })?;
-
-        self.included_files.insert(canon.clone());
-
-        let mut lexer = Lexer::new(&source);
-        let tokens = lexer.tokenize()?;
-        let mut parser = Parser::new(tokens);
-        let stmts = parser.parse()?;
-
-        let prev_file = self.current_file.replace(canon);
-        let exec_res = self.execute_block(&stmts);
-        self.current_file = prev_file;
-
-        match exec_res? {
-            ControlFlow::Return(val) => Ok(val),
-            ControlFlow::None => Ok(Value::Int(1)),
-            ControlFlow::Throw(exc) => {
-                self.pending_exception = Some(exc);
-                Err("__RADR_THROW__".to_string())
-            }
-            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
-            ControlFlow::Break(_) | ControlFlow::Continue(_) => {
-                Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
-            }
-        }
+        self.include_path(raw_path, kind, false)
     }
 
     fn eval_binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Result<Value, String> {
@@ -1909,10 +1927,13 @@ impl Interpreter {
             return Ok(res);
         }
 
-        let func_val = if let Some(f) = self.functions.get(callee).cloned() {
-            f
+        let resolved = self.resolve_function_name(callee);
+        let (func_val, fname) = if let Some(f) = self.functions.get(&resolved).cloned() {
+            (f, resolved.clone())
+        } else if let Some(f) = self.functions.get(callee).cloned() {
+            (f, callee.to_string())
         } else if let Ok(v) = self.get_var(callee) {
-            v
+            (v, callee.to_string())
         } else {
             return Err(format!(
                 "[Runtime Error] Fungsi '{}' tidak ditemukan",
@@ -1920,7 +1941,10 @@ impl Interpreter {
             ));
         };
 
-        self.invoke_callable(func_val, args)
+        self.function_stack.push(fname);
+        let r = self.invoke_callable(func_val, args);
+        self.function_stack.pop();
+        r
     }
 
     fn resolve_relative_path(&self, raw_path: &str) -> PathBuf {
@@ -3824,9 +3848,21 @@ impl Interpreter {
                 let exists = self.functions.contains_key(&fn_name) || builtins.contains(&fn_name.as_str());
                 Ok(Some(Value::Bool(exists)))
             }
+            "spl_autoload_register" => {
+                let cb = args.first().cloned().unwrap_or(Value::Null);
+                self.autoloaders.push(cb);
+                Ok(Some(Value::Bool(true)))
+            }
             "class_exists" => {
                 let cls_name = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
-                Ok(Some(Value::Bool(self.classes.contains_key(&cls_name))))
+                let resolved = self.resolve_class_name(&cls_name);
+                let mut exists = self.classes.contains_key(&resolved) || self.classes.contains_key(&cls_name);
+                if !exists {
+                    // ponytail: always autoloads (PHP default true); upgrade $autoload param
+                    let _ = self.try_autoload(&resolved);
+                    exists = self.classes.contains_key(&resolved) || self.classes.contains_key(&cls_name);
+                }
+                Ok(Some(Value::Bool(exists)))
             }
             "method_exists" => {
                 if args.len() < 2 {
@@ -3898,6 +3934,193 @@ impl Interpreter {
 
     // --- Helper OOP, Enum & Exception ---
 
+    fn resolve_name(&self, name: &str, aliases: &HashMap<String, String>) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        // qualified: Foo\Bar -> check first segment alias
+        if let Some((first, rest)) = name.split_once('\\') {
+            if let Some(mapped) = aliases.get(first) {
+                let base = mapped.trim_start_matches('\\');
+                return format!("{}\\{}", base, rest);
+            }
+            return match &self.current_namespace {
+                Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+                _ => name.to_string(),
+            };
+        }
+        // unqualified
+        if let Some(mapped) = aliases.get(name) {
+            return mapped.trim_start_matches('\\').to_string();
+        }
+        match &self.current_namespace {
+            Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+            _ => name.to_string(),
+        }
+    }
+
+    fn resolve_class_name(&self, name: &str) -> String {
+        self.resolve_name(name, &self.use_aliases)
+    }
+
+    fn try_autoload(&mut self, class_name: &str) -> Result<bool, String> {
+        let loaders = self.autoloaders.clone();
+        for loader in loaders {
+            if matches!(loader, Value::Null) {
+                // ponytail: default PSR-4-ish loader — relative/absolute .rshp by FQN path
+                let rel = class_name.replace('\\', "/") + ".rshp";
+                let resolved = self.resolve_relative_path(&rel);
+                if resolved.exists() {
+                    let _ = self.include_path(&rel, IncludeKind::IncludeOnce, true);
+                    if self.class_known(class_name) { return Ok(true); }
+                }
+            } else {
+                self.invoke_callable(loader, vec![Value::String(class_name.to_string())])?;
+                if self.class_known(class_name) { return Ok(true); }
+            }
+        }
+        Ok(false)
+    }
+
+    fn class_known(&self, class_name: &str) -> bool {
+        self.classes.contains_key(class_name)
+            || self.interfaces.contains_key(class_name)
+            || self.traits.contains_key(class_name)
+            || self.enums.contains_key(class_name)
+    }
+
+    /// Include/require logic shared by eval_include and autoloader.
+    fn include_path(&mut self, raw_path: &str, kind: IncludeKind, is_autoload: bool) -> Result<Value, String> {
+        let candidate = Path::new(raw_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(ref cur) = self.current_file {
+            if let Some(parent) = cur.parent() { parent.join(candidate) } else { candidate.to_path_buf() }
+        } else {
+            candidate.to_path_buf()
+        };
+
+        let is_required = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
+        let is_once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
+
+        let canon = match fs::canonicalize(&resolved) {
+            Ok(p) => p,
+            Err(_) => {
+                if is_autoload { return Ok(Value::Bool(false)); }
+                if is_required {
+                    return Err(format!("[Fatal Error] require(): Gagal membuka file '{}'", resolved.display()));
+                } else {
+                    eprintln!("[Warning] include(): Gagal membuka file '{}'", resolved.display());
+                    return Ok(Value::Bool(false));
+                }
+            }
+        };
+
+        if is_once && self.included_files.contains(&canon) {
+            return Ok(Value::Bool(true));
+        }
+
+        let source = fs::read_to_string(&canon).map_err(|e| {
+            format!("[Runtime Error] Gagal membaca '{}': {}", canon.display(), e)
+        })?;
+
+        self.included_files.insert(canon.clone());
+        let mut lexer = Lexer::new(&source);
+        let tokens = lexer.tokenize()?;
+        let mut parser = Parser::new(tokens);
+        let stmts = parser.parse()?;
+
+        let prev_file = self.current_file.replace(canon);
+        let prev_ns = self.current_namespace.clone();
+        let prev_use = self.use_aliases.clone();
+        let prev_use_fn = self.use_function_aliases.clone();
+        let prev_use_const = self.use_const_aliases.clone();
+        self.current_namespace = None;
+        self.use_aliases.clear();
+        self.use_function_aliases.clear();
+        self.use_const_aliases.clear();
+        let exec_res = self.execute_block(&stmts);
+        self.current_file = prev_file;
+        self.current_namespace = prev_ns;
+        self.use_aliases = prev_use;
+        self.use_function_aliases = prev_use_fn;
+        self.use_const_aliases = prev_use_const;
+
+        match exec_res? {
+            ControlFlow::Return(val) => Ok(val),
+            ControlFlow::None => Ok(Value::Int(1)),
+            ControlFlow::Throw(exc) => { self.pending_exception = Some(exc); Err("__RADR_THROW__".to_string()) }
+            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+            ControlFlow::Break(_) | ControlFlow::Continue(_) => Err("[Runtime Error] 'break'/'continue' di luar loop".to_string()),
+        }
+    }
+
+    fn qualify_decl_name(&self, name: &str) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        match &self.current_namespace {
+            Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+            _ => name.to_string(),
+        }
+    }
+
+    fn resolve_function_name(&self, name: &str) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        if let Some((first, rest)) = name.split_once('\\') {
+            if let Some(mapped) = self.use_function_aliases.get(first) {
+                return format!("{}\\{}", mapped.trim_start_matches('\\'), rest);
+            }
+            return match &self.current_namespace {
+                Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+                _ => name.to_string(),
+            };
+        }
+        if let Some(mapped) = self.use_function_aliases.get(name) {
+            return mapped.trim_start_matches('\\').to_string();
+        }
+        // Unqualified: prefer current-ns function, else global name.
+        if let Some(ns) = &self.current_namespace
+            && !ns.is_empty()
+        {
+            let fq = format!("{}\\{}", ns, name);
+            if self.functions.contains_key(&fq) {
+                return fq;
+            }
+        }
+        name.to_string()
+    }
+
+    fn resolve_const_name(&self, name: &str) -> String {
+        if name.starts_with('\\') {
+            return name.trim_start_matches('\\').to_string();
+        }
+        if let Some((first, rest)) = name.split_once('\\') {
+            if let Some(mapped) = self.use_const_aliases.get(first) {
+                return format!("{}\\{}", mapped.trim_start_matches('\\'), rest);
+            }
+            return match &self.current_namespace {
+                Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
+                _ => name.to_string(),
+            };
+        }
+        if let Some(mapped) = self.use_const_aliases.get(name) {
+            return mapped.trim_start_matches('\\').to_string();
+        }
+        // Unqualified: prefer current-ns constant, else global name.
+        if let Some(ns) = &self.current_namespace
+            && !ns.is_empty()
+        {
+            let fq = format!("{}\\{}", ns, name);
+            if self.global_constants.contains_key(&fq) {
+                return fq;
+            }
+        }
+        name.to_string()
+    }
+
     fn resolve_class_keyword(&self, name: &str) -> Result<String, String> {
         match name {
             "static" => self
@@ -3925,7 +4148,7 @@ impl Interpreter {
                     format!("[Runtime Error] Class '{}' tidak memiliki parent class", current)
                 })
             }
-            other => Ok(other.to_string()),
+            other => Ok(self.resolve_class_name(other)),
         }
     }
 
@@ -4004,6 +4227,9 @@ impl Interpreter {
     }
 
     fn instantiate_class(&mut self, class_name: &str, args: Vec<Value>) -> Result<Value, String> {
+        if !self.classes.contains_key(class_name) {
+            self.try_autoload(class_name)?;
+        }
         let chain = self.collect_inheritance_chain(class_name)?;
         let mut props = HashMap::new();
 
@@ -4081,7 +4307,9 @@ impl Interpreter {
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
         self.called_class_stack.push(class_name.clone());
+        self.function_stack.push(method.name.clone());
         let exec_res = self.execute_block(&method.body);
+        self.function_stack.pop();
         self.called_class_stack.pop();
         self.class_stack.pop();
         self.scopes.pop();
@@ -4111,6 +4339,9 @@ impl Interpreter {
         method_name: &str,
         args: Vec<Value>,
     ) -> Result<Value, String> {
+        if !self.classes.contains_key(class_name) {
+            self.try_autoload(class_name)?;
+        }
         let found = self.find_method_in_hierarchy(class_name, method_name);
         let (owner_class, method) = match found {
             Some(x) => x,
@@ -4151,7 +4382,9 @@ impl Interpreter {
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
         self.called_class_stack.push(class_name.to_string());
+        self.function_stack.push(method.name.clone());
         let exec_res = self.execute_block(&method.body);
+        self.function_stack.pop();
         self.called_class_stack.pop();
         self.class_stack.pop();
         self.scopes.pop();
@@ -4394,10 +4627,10 @@ impl Interpreter {
             Value::Object(obj_rc) => obj_rc.borrow().class_name.clone(),
             _ => return false,
         };
-
+        let resolved_expected: Vec<String> = expected_types.iter().map(|t| self.resolve_class_name(t)).collect();
         let mut cursor = Some(actual_class);
         while let Some(curr) = cursor {
-            if expected_types.iter().any(|t| t == &curr) {
+            if expected_types.iter().any(|t| t == &curr) || resolved_expected.iter().any(|t| t == &curr) {
                 return true;
             }
             cursor = self.classes.get(&curr).and_then(|d| d.parent.clone());

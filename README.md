@@ -28,6 +28,7 @@
 | **Database** | Embedded SQLite via `rusqlite` with parameterized queries (`db_exec`, `db_query`) |
 | **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof`, string interpolation, `declare(strict_types=1)` |
 | **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions, `public`/`protected`/`private`, `abstract`/`final`/`readonly`, type hints + return types, constructor promotion, anonymous classes, magic methods, Late Static Binding |
+| **Namespaces** | `namespace`/`use` (alias + group), `use function`/`use const`, FQN, `spl_autoload_register()` (PSR-4-ish file autoload), magic constants (`__NAMESPACE__`, `__CLASS__`, `__FILE__`, `__DIR__`, `__FUNCTION__`, `__METHOD__`, `__LINE__`) |
 | **Stdlib** | 165 builtins: arrays, strings, regex, math, hash/crypto, date, filesystem, URL/env, sessions, SQLite |
 | **Distribution** | Single native binary via `cargo build --release` — zero runtime dependencies |
 
@@ -66,7 +67,7 @@ Source Code (.rshp)
 ### Prerequisites
 
 - [Rust toolchain](https://rustup.rs/) 1.85+ (edition 2024)
-- Windows 10/11 (primary target; WebView2 bundled for desktop mode)
+- Windows 10/11 (WebView2) or macOS (WKWebView) for desktop mode; Linux supported for CLI/server
 
 ### Installation
 
@@ -281,7 +282,7 @@ Create `settings.json` in the working directory or beside `rshp.exe`:
 | **Phase 1** | ✅ Complete | Operators, statements, control flow (`for`, `switch`, `break n`, `unset`, `global`, variadic, closures, destructuring) |
 | **Phase 2** | ✅ Complete | Professional stdlib expansion — 165 builtins |
 | **Phase 3** | ✅ Complete | Type system, class/method modifiers, magic methods, Late Static Binding |
-| **Phase 4** | 📋 Planned | Namespaces, autoloading, PSR-4 |
+| **Phase 4** | ✅ Complete (core) | Namespaces, `use` imports, autoloading (PSR-4-ish) |
 
 Full detail lives in [`docs/ROADMAP.md`](docs/ROADMAP.md); today's exact capabilities are in [`docs/SUPPORTED_FEATURES.md`](docs/SUPPORTED_FEATURES.md).
 

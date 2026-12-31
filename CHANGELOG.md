@@ -6,6 +6,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
+### Added
+
+#### Namespaces, imports, autoloading (Phase 4, core)
+- `namespace Name;` statement form and `namespace Name { ... }` / `namespace { ... }` brace forms.
+- Fully-qualified names (`\A\B`) in declarations, `new`, `extends`/`implements`, `instanceof`, `catch`, static access.
+- `use A\B\C;` with alias, group `use A\B\{C, D as E};`, `use function`/`use const` + aliases.
+- Namespace/use state saved/restored across `include`/`require`; function/const name resolution (ns-qualified preferred, unqualified fallback).
+- Magic constants: `__NAMESPACE__`, `__CLASS__`, `__FILE__`, `__DIR__`, `__FUNCTION__`, `__METHOD__`, `__LINE__` (parse-time line literal).
+- `spl_autoload_register()` (callable or default file-based PSR-4-ish `Ns\Class` -> `Ns/Class.rshp`) + autoload hook on missing class/`class_exists()`.
+
+#### Desktop
+- macOS: Command+Q closes the desktop window.
+
+### Known limitations (Phase 4)
+- Unqualified function fallback prefers ns-then-global (no per-call global fallback retry on miss inside ns body).
+- `__LINE__` is a parse-time literal (not runtime-evaluated span).
+- Autoloader error-handling parity is minimal; multi-namespace-block edge cases not exhaustively tested.
+
 ## [0.1.0] - 2026-12-31
 
 First tagged release of `rshp`. This entry covers the entire project history to date.
