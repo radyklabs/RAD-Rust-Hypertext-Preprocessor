@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+> Target release: **0.3.0** (MINOR, not tagged). Evaluation: backward-compatible Phase 5A language additions (nullsafe `?->`, throw expression, heredoc/nowdoc, named arguments, first-class callable syntax) and a throw-propagation bugfix; no breaking API/CLI/config changes. Promote this section to `0.3.0 - YYYY-MM-DD` only on explicit release command.
+
 ### Added
 
 #### Language (Phase 5A, in progress)
