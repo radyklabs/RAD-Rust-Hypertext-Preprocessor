@@ -26,8 +26,9 @@
 | **Templating** | First-class HTML templating with `<?rshp ... ?>` code blocks, mixed HTML mode |
 | **HTTP Server** | Built-in zero-config dev server (`rshp serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_SERVER` |
 | **Database** | Embedded SQLite via `rusqlite` with parameterized queries (`db_exec`, `db_query`) |
-| **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof` |
-| **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions |
+| **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof`, string interpolation, `declare(strict_types=1)` |
+| **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions, `public`/`protected`/`private`, `abstract`/`final`/`readonly`, type hints + return types, constructor promotion, anonymous classes, magic methods, Late Static Binding |
+| **Stdlib** | 165 builtins: arrays, strings, regex, math, hash/crypto, date, filesystem, URL/env, sessions, SQLite |
 | **Distribution** | Single native binary via `cargo build --release` — zero runtime dependencies |
 
 ---
@@ -148,7 +149,7 @@ try {
 ?>
 ```
 
-> Not yet available (planned; see [Project Status](#-project-status)): string interpolation (`"$name"` — use concatenation with `.`), variable function calls (`$fn()`), typed properties (`public string $x`), parameter/return type hints, multi-line `function () use (...)` closures.
+> Also available: string interpolation (`"$name"`), variable function calls (`$fn()`), typed properties (`public string $x`), parameter/return type hints (nullable `?T` and union `A|B`), and multi-line `function () use (...)` closures. See [Project Status](#-project-status).
 
 ### Built-in Superglobals
 
@@ -158,8 +159,10 @@ try {
 | `$_POST` | Form/JSON payload |
 | `$_REQUEST` | Combined GET + POST |
 | `$_SERVER` | Server info + `RAW_BODY` |
-
-Planned (Phase 2, not implemented yet): `$_COOKIE`, `$_SESSION`, `$_FILES`, `$_ENV`.
+| `$_COOKIE` | Request cookies |
+| `$_SESSION` | Native session store (`session_start()`) |
+| `$_FILES` | Uploaded files |
+| `$_ENV` | Environment variables |
 
 ### Database (SQLite)
 
@@ -275,12 +278,12 @@ Create `settings.json` in the working directory or beside `rshp.exe`:
 
 | Phase | Status | Description |
 |-------|--------|-------------|
-| **Phase 1** | 🚧 In Progress | Operators done (`??`, `??=`, `?:`, `<=>`, `**`, compound assign, `instanceof`, casts, `@`); statements pending (`for`, `switch`, `break`, `unset`, `global`, variadic params) |
-| **Phase 2** | 📋 Planned | Professional stdlib expansion |
-| **Phase 3** | 📋 Planned | Type system, modifiers, magic methods |
+| **Phase 1** | ✅ Complete | Operators, statements, control flow (`for`, `switch`, `break n`, `unset`, `global`, variadic, closures, destructuring) |
+| **Phase 2** | ✅ Complete | Professional stdlib expansion — 165 builtins |
+| **Phase 3** | ✅ Complete | Type system, class/method modifiers, magic methods, Late Static Binding |
 | **Phase 4** | 📋 Planned | Namespaces, autoloading, PSR-4 |
 
-See the [Project Status](#-project-status) table above for phase milestones.
+Full detail lives in [`docs/ROADMAP.md`](docs/ROADMAP.md); today's exact capabilities are in [`docs/SUPPORTED_FEATURES.md`](docs/SUPPORTED_FEATURES.md).
 
 ---
 
