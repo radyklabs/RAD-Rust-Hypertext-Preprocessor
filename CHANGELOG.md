@@ -33,6 +33,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Request body size limit (8MB) -> `413 Payload Too Large`.
 - `multipart/form-data` parsing -> `$_POST` + `$_FILES` (tmp upload file); added `is_uploaded_file()` / `move_uploaded_file()`.
 - File-backed session persistence (`/tmp/rshp_sessions/<id>.json`) keyed by `RSHPSESSID` cookie; session saved on request end when started.
+- HTTP hardening (minimal): read timeout, method allowlist + `OPTIONS`/`405`, URI length limit (`414`), explicit `Connection: close`, status-text map fixed (no unknown->200).
 
 ### Deferred (5B)
 - `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).

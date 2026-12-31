@@ -91,6 +91,7 @@ pub fn start_background_server(host: &str, port: u16, root_dir: &Path) -> Result
 }
 
 fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), String> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(&mut stream);
     let mut request_line = String::new();
     reader
@@ -104,6 +105,19 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
 
     let method = parts[0].to_string();
     let raw_uri = parts[1].to_string();
+    let allowed = ["GET","HEAD","POST","PUT","DELETE","PATCH","OPTIONS"];
+    if !allowed.contains(&method.as_str()) {
+        send_response(&mut stream, 405, &[("Content-Type".into(),"text/plain; charset=utf-8".into()),("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into())], b"405 Method Not Allowed")?;
+        return Ok(());
+    }
+    if raw_uri.len() > 8192 {
+        send_response(&mut stream, 414, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"414 URI Too Long")?;
+        return Ok(());
+    }
+    if method == "OPTIONS" {
+        send_response(&mut stream, 204, &[("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into()),("Content-Length".into(),"0".into())], b"")?;
+        return Ok(());
+    }
 
     // Baca HTTP Headers sampai baris kosong
     let mut content_length: usize = 0;
@@ -618,13 +632,23 @@ fn status_text(code: u16) -> &'static str {
     match code {
         200 => "200 OK",
         201 => "201 Created",
+        204 => "204 No Content",
+        301 => "301 Moved Permanently",
+        302 => "302 Found",
+        304 => "304 Not Modified",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
+        413 => "413 Payload Too Large",
+        414 => "414 URI Too Long",
+        415 => "415 Unsupported Media Type",
+        422 => "422 Unprocessable Entity",
+        429 => "429 Too Many Requests",
         500 => "500 Internal Server Error",
-        _ => "200 OK",
+        503 => "503 Service Unavailable",
+        _ => "500 Internal Server Error",
     }
 }
 
@@ -638,7 +662,11 @@ fn send_response(
     for (k, v) in headers {
         header_block.push_str(&format!("{}: {}\r\n", k, v));
     }
-    header_block.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    let has_len = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Content-Length"));
+    let has_conn = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("Connection"));
+    if !has_len { header_block.push_str(&format!("Content-Length: {}\r\n", body.len())); }
+    if !has_conn { header_block.push_str("Connection: close\r\n"); }
+    header_block.push_str("\r\n");
 
     stream
         .write_all(header_block.as_bytes())
