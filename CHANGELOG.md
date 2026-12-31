@@ -6,6 +6,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-31
+
 ### Added
 
 #### Namespaces, imports, autoloading (Phase 4, core)
@@ -15,6 +17,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Namespace/use state saved/restored across `include`/`require`; function/const name resolution (ns-qualified preferred, unqualified fallback).
 - Magic constants: `__NAMESPACE__`, `__CLASS__`, `__FILE__`, `__DIR__`, `__FUNCTION__`, `__METHOD__`, `__LINE__` (parse-time line literal).
 - `spl_autoload_register()` (callable or default file-based PSR-4-ish `Ns\Class` -> `Ns/Class.rshp`) + autoload hook on missing class/`class_exists()`.
+
+#### Desktop
+- macOS: Command+Q closes the desktop window.
 
 ### Known limitations (Phase 4)
 - Unqualified function fallback prefers ns-then-global (no per-call global fallback retry on miss inside ns body).
