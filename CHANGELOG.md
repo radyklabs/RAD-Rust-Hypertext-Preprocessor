@@ -17,13 +17,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Named arguments for user-defined functions, methods, static methods, and constructors (`name: value`, reorder/skip defaults).
 - First-class callable syntax `fn(...)` / `$obj->m(...)` / `Class::m(...)` (PHP 8.1).
 
-#### Standard library (Phase 5B, in progress)
+#### Standard library (Phase 5B, core)
 - Scalar conversion/introspection: `intval()`, `floatval()`/`doubleval()`, `strval()`, `boolval()`, `gettype()`.
 - String: `ucfirst()`, `lcfirst()`, `ucwords()`, `strrev()`, `str_split()`, `str_shuffle()`, `chunk_split()`, `wordwrap()`.
-- Array: `array_key_first()`, `array_key_last()`, `range()`, `array_walk()`, `array_replace()`.
+- Array: `array_key_first()`, `array_key_last()`, `range()`, `array_walk()`, `array_replace()` (`usort` existed pre-5B).
 - Regex: `preg_quote()`, `preg_last_error()`.
-- JSON: `json_last_error()`, `json_last_error_msg()`.
+- JSON: `json_last_error()`, `json_last_error_msg()` now track real decode/encode/validate error state.
+- Validation: `filter_var()` minimal (VALIDATE_INT/EMAIL/URL/BOOLEAN, SANITIZE_NUMBER_INT/EMAIL, default pass-through).
 - Misc: `parse_ini_string()`.
+
+### Deferred (5B)
+- `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).
+- `DateTimeImmutable` class (large object model; prefer procedural `date_*` additions when needed).
+- Full `filter_var` flag/option matrices; `mb_*`/intl.
 
 ### Fixed
 - Throw inside user-defined functions now propagates as catchable exception (`__RADR_THROW__`) instead of being stringified as uncaught.

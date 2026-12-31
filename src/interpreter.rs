@@ -91,6 +91,8 @@ pub struct Interpreter {
     use_const_aliases: HashMap<String, String>,
     autoloaders: Vec<Value>,
     function_stack: Vec<String>,
+    last_json_error: i64,
+    last_json_error_msg: String,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -466,6 +468,8 @@ impl Interpreter {
             use_const_aliases: HashMap::new(),
             autoloaders: Vec::new(),
             function_stack: Vec::new(),
+            last_json_error: 0,
+            last_json_error_msg: "No error".to_string(),
         };
         // Predefined constants (values from php-src)
         interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
@@ -2145,9 +2149,10 @@ impl Interpreter {
                     .first()
                     .ok_or("[Runtime Error] json_encode() butuh minimal 1 argumen")?;
                 let json_val = Self::radr_to_json(val);
-                let out = serde_json::to_string(&json_val)
-                    .map_err(|e| format!("[JSON Error] Gagal encode JSON: {}", e))?;
-                Ok(Some(Value::String(out)))
+                match serde_json::to_string(&json_val) {
+                    Ok(out) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Value::String(out))) }
+                    Err(e) => { self.last_json_error = 5; self.last_json_error_msg = e.to_string(); Err(format!("[JSON Error] Gagal encode JSON: {}", e)) }
+                }
             }
             "json_decode" => {
                 let raw = args
@@ -2155,8 +2160,8 @@ impl Interpreter {
                     .ok_or("[Runtime Error] json_decode() butuh minimal 1 argumen")?
                     .to_radr_string();
                 match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(parsed) => Ok(Some(Self::json_to_radr(parsed))),
-                    Err(_) => Ok(Some(Value::Null)),
+                    Ok(parsed) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Self::json_to_radr(parsed))) }
+                    Err(e) => { self.last_json_error = 4; self.last_json_error_msg = e.to_string(); Ok(Some(Value::Null)) }
                 }
             }
             "json_validate" => {
@@ -2164,11 +2169,13 @@ impl Interpreter {
                     .first()
                     .ok_or("[Runtime Error] json_validate() butuh 1 argumen")?
                     .to_radr_string();
-                let is_valid = serde_json::from_str::<serde_json::Value>(&raw).is_ok();
-                Ok(Some(Value::Bool(is_valid)))
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(_) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Value::Bool(true))) }
+                    Err(e) => { self.last_json_error = 4; self.last_json_error_msg = e.to_string(); Ok(Some(Value::Bool(false))) }
+                }
             }
-            "json_last_error" => Ok(Some(Value::Int(0))),
-            "json_last_error_msg" => Ok(Some(Value::String("No error".to_string()))),
+            "json_last_error" => Ok(Some(Value::Int(self.last_json_error))),
+            "json_last_error_msg" => Ok(Some(Value::String(self.last_json_error_msg.clone()))),
 
             // --- Array & PHP 8.1 - 8.5 Helpers ---
             "count" => {
@@ -3753,6 +3760,38 @@ impl Interpreter {
                     return Ok(Some(out.entries.iter().find(|(k,_)| matches!(k, ArrayKey::Str(s) if s==key)).map(|(_,v)| v.clone()).unwrap_or(Value::Null)));
                 }
                 Ok(Some(Value::Array(out)))
+            }
+            "filter_var" => {
+                let v = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let filter = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i), Value::String(s)=>s.parse().ok(), _=>None }).unwrap_or(0);
+                // PHP filter IDs (common): 258=VALIDATE_INT, 274=VALIDATE_EMAIL, 273=VALIDATE_URL, 258? actually 257=INT, 274=EMAIL, 277=URL, 258=BOOLEAN
+                let ok = match filter {
+                    257 => v.trim().parse::<i64>().is_ok(), // FILTER_VALIDATE_INT
+                    258 => matches!(v.trim().to_lowercase().as_str(), "1"|"true"|"yes"|"on"|"0"|"false"|"no"|"off"|""), // FILTER_VALIDATE_BOOL (loose)
+                    274 => { // FILTER_VALIDATE_EMAIL (simple)
+                        let parts: Vec<&str> = v.split('@').collect();
+                        parts.len()==2 && !parts[0].is_empty() && parts[1].contains('.') && !parts[1].starts_with('.') && !parts[1].ends_with('.')
+                    }
+                    273 => v.starts_with("http://") || v.starts_with("https://") || v.contains("://"), // FILTER_VALIDATE_URL (simple)
+                    513 => { // FILTER_SANITIZE_EMAIL
+                        let s: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || "@._-+!#$%&'*+/=?^`{|}~".contains(*c)).collect();
+                        return Ok(Some(Value::String(s)));
+                    }
+                    515 => { // FILTER_SANITIZE_NUMBER_INT
+                        let s: String = v.chars().filter(|c| c.is_ascii_digit() || *c=='+' || *c=='-').collect();
+                        return Ok(Some(Value::String(s)));
+                    }
+                    516 | 0 => return Ok(Some(Value::String(v))), // default / sanitize string-ish
+                    _ => return Ok(Some(Value::String(v))),
+                };
+                if ok {
+                    // for validate_int return int
+                    if filter == 257 { return Ok(Some(Value::Int(v.trim().parse::<i64>().unwrap_or(0)))); }
+                    if filter == 258 { return Ok(Some(Value::Bool(matches!(v.trim().to_lowercase().as_str(), "1"|"true"|"yes"|"on")))); }
+                    Ok(Some(Value::String(v)))
+                } else {
+                    Ok(Some(Value::Bool(false)))
+                }
             }
             "parse_ini_string" => {
                 let ini = args.first().ok_or("[Runtime Error] parse_ini_string() butuh 1 argumen")?.to_radr_string();

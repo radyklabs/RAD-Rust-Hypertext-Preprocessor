@@ -35,4 +35,25 @@ check("parse_ini_string a", $ini["a"], 1);
 check("parse_ini_string b", $ini["b"], "hello");
 check("parse_ini_string sec", $ini["sec"]["c"], true);
 
+// usort (sanity - existed before 5B)
+$au = [3,1,2]; usort($au, function($x,$y){ return $x - $y; }); check("usort", $au[0], 1);
+
+// filter_var
+check("filter email ok", filter_var("a@b.com", 274), "a@b.com");
+check("filter email bad", filter_var("nope", 274), false);
+check("filter int ok", filter_var("42", 257), 42);
+check("filter int bad", filter_var("x", 257), false);
+check("filter url ok", filter_var("https://x.com", 273), "https://x.com");
+check("sanitize number", filter_var("a1b2", 515), "12");
+
+// json_last_error state
+json_decode('{"a":1}');
+check("json_last_error ok", json_last_error(), 0);
+check("json_last_error_msg ok", json_last_error_msg(), "No error");
+json_decode('{bad');
+check("json_last_error bad", json_last_error(), 4);
+check("json_last_error_msg bad", json_last_error_msg() != "No error", true);
+json_validate("[1]");
+check("json_last_error validate", json_last_error(), 0);
+
 if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }
