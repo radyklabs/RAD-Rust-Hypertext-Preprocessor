@@ -1,0 +1,5 @@
+<?rshp
+namespace Autoload;
+class Demo {
+    public static function hi() { return "demo"; }
+}

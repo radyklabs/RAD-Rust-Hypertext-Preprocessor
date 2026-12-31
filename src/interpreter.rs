@@ -1809,87 +1809,7 @@ impl Interpreter {
     }
 
     fn eval_include(&mut self, kind: IncludeKind, raw_path: &str) -> Result<Value, String> {
-        let candidate = Path::new(raw_path);
-        let resolved = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else if let Some(ref cur) = self.current_file {
-            if let Some(parent) = cur.parent() {
-                parent.join(candidate)
-            } else {
-                candidate.to_path_buf()
-            }
-        } else {
-            candidate.to_path_buf()
-        };
-
-        let is_required = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
-        let is_once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
-
-        let canon = match fs::canonicalize(&resolved) {
-            Ok(p) => p,
-            Err(_) => {
-                if is_required {
-                    return Err(format!(
-                        "[Fatal Error] require(): Gagal membuka file '{}'",
-                        resolved.display()
-                    ));
-                } else {
-                    eprintln!(
-                        "[Warning] include(): Gagal membuka file '{}'",
-                        resolved.display()
-                    );
-                    return Ok(Value::Bool(false));
-                }
-            }
-        };
-
-        if is_once && self.included_files.contains(&canon) {
-            return Ok(Value::Bool(true));
-        }
-
-        let source = fs::read_to_string(&canon).map_err(|e| {
-            format!(
-                "[Runtime Error] Gagal membaca '{}': {}",
-                canon.display(),
-                e
-            )
-        })?;
-
-        self.included_files.insert(canon.clone());
-
-        let mut lexer = Lexer::new(&source);
-        let tokens = lexer.tokenize()?;
-        let mut parser = Parser::new(tokens);
-        let stmts = parser.parse()?;
-
-        let prev_file = self.current_file.replace(canon);
-        let prev_ns = self.current_namespace.clone();
-        let prev_use = self.use_aliases.clone();
-        let prev_use_fn = self.use_function_aliases.clone();
-        let prev_use_const = self.use_const_aliases.clone();
-        self.current_namespace = None;
-        self.use_aliases.clear();
-        self.use_function_aliases.clear();
-        self.use_const_aliases.clear();
-        let exec_res = self.execute_block(&stmts);
-        self.current_file = prev_file;
-        self.current_namespace = prev_ns;
-        self.use_aliases = prev_use;
-        self.use_function_aliases = prev_use_fn;
-        self.use_const_aliases = prev_use_const;
-
-        match exec_res? {
-            ControlFlow::Return(val) => Ok(val),
-            ControlFlow::None => Ok(Value::Int(1)),
-            ControlFlow::Throw(exc) => {
-                self.pending_exception = Some(exc);
-                Err("__RADR_THROW__".to_string())
-            }
-            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
-            ControlFlow::Break(_) | ControlFlow::Continue(_) => {
-                Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
-            }
-        }
+        self.include_path(raw_path, kind, false)
     }
 
     fn eval_binary(&mut self, left: &Expr, op: BinaryOp, right: &Expr) -> Result<Value, String> {
@@ -3929,9 +3849,7 @@ impl Interpreter {
                 Ok(Some(Value::Bool(exists)))
             }
             "spl_autoload_register" => {
-                let cb = args.first().cloned().ok_or_else(|| {
-                    "[Runtime Error] spl_autoload_register() membutuhkan 1 argumen".to_string()
-                })?;
+                let cb = args.first().cloned().unwrap_or(Value::Null);
                 self.autoloaders.push(cb);
                 Ok(Some(Value::Bool(true)))
             }
@@ -4048,16 +3966,93 @@ impl Interpreter {
     fn try_autoload(&mut self, class_name: &str) -> Result<bool, String> {
         let loaders = self.autoloaders.clone();
         for loader in loaders {
-            self.invoke_callable(loader, vec![Value::String(class_name.to_string())])?;
-            if self.classes.contains_key(class_name)
-                || self.interfaces.contains_key(class_name)
-                || self.traits.contains_key(class_name)
-                || self.enums.contains_key(class_name)
-            {
-                return Ok(true);
+            if matches!(loader, Value::Null) {
+                // ponytail: default PSR-4-ish loader — relative/absolute .rshp by FQN path
+                let rel = class_name.replace('\\', "/") + ".rshp";
+                let resolved = self.resolve_relative_path(&rel);
+                if resolved.exists() {
+                    let _ = self.include_path(&rel, IncludeKind::IncludeOnce, true);
+                    if self.class_known(class_name) { return Ok(true); }
+                }
+            } else {
+                self.invoke_callable(loader, vec![Value::String(class_name.to_string())])?;
+                if self.class_known(class_name) { return Ok(true); }
             }
         }
         Ok(false)
+    }
+
+    fn class_known(&self, class_name: &str) -> bool {
+        self.classes.contains_key(class_name)
+            || self.interfaces.contains_key(class_name)
+            || self.traits.contains_key(class_name)
+            || self.enums.contains_key(class_name)
+    }
+
+    /// Include/require logic shared by eval_include and autoloader.
+    fn include_path(&mut self, raw_path: &str, kind: IncludeKind, is_autoload: bool) -> Result<Value, String> {
+        let candidate = Path::new(raw_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(ref cur) = self.current_file {
+            if let Some(parent) = cur.parent() { parent.join(candidate) } else { candidate.to_path_buf() }
+        } else {
+            candidate.to_path_buf()
+        };
+
+        let is_required = matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce);
+        let is_once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
+
+        let canon = match fs::canonicalize(&resolved) {
+            Ok(p) => p,
+            Err(_) => {
+                if is_autoload { return Ok(Value::Bool(false)); }
+                if is_required {
+                    return Err(format!("[Fatal Error] require(): Gagal membuka file '{}'", resolved.display()));
+                } else {
+                    eprintln!("[Warning] include(): Gagal membuka file '{}'", resolved.display());
+                    return Ok(Value::Bool(false));
+                }
+            }
+        };
+
+        if is_once && self.included_files.contains(&canon) {
+            return Ok(Value::Bool(true));
+        }
+
+        let source = fs::read_to_string(&canon).map_err(|e| {
+            format!("[Runtime Error] Gagal membaca '{}': {}", canon.display(), e)
+        })?;
+
+        self.included_files.insert(canon.clone());
+        let mut lexer = Lexer::new(&source);
+        let tokens = lexer.tokenize()?;
+        let mut parser = Parser::new(tokens);
+        let stmts = parser.parse()?;
+
+        let prev_file = self.current_file.replace(canon);
+        let prev_ns = self.current_namespace.clone();
+        let prev_use = self.use_aliases.clone();
+        let prev_use_fn = self.use_function_aliases.clone();
+        let prev_use_const = self.use_const_aliases.clone();
+        self.current_namespace = None;
+        self.use_aliases.clear();
+        self.use_function_aliases.clear();
+        self.use_const_aliases.clear();
+        let exec_res = self.execute_block(&stmts);
+        self.current_file = prev_file;
+        self.current_namespace = prev_ns;
+        self.use_aliases = prev_use;
+        self.use_function_aliases = prev_use_fn;
+        self.use_const_aliases = prev_use_const;
+
+        match exec_res? {
+            ControlFlow::Return(val) => Ok(val),
+            ControlFlow::None => Ok(Value::Int(1)),
+            ControlFlow::Throw(exc) => { self.pending_exception = Some(exc); Err("__RADR_THROW__".to_string()) }
+            ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
+            ControlFlow::Break(_) | ControlFlow::Continue(_) => Err("[Runtime Error] 'break'/'continue' di luar loop".to_string()),
+        }
     }
 
     fn qualify_decl_name(&self, name: &str) -> String {

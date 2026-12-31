@@ -70,6 +70,10 @@ namespace {
     // spl_autoload_register
     $ok = spl_autoload_register(function($name) { return null; });
     check("spl_autoload_register returns true", $ok, true);
+
+    // default file autoload (PSR-4-ish): Autoload\Demo -> Autoload/Demo.rshp
+    spl_autoload_register();
+    check("file autoload", \Autoload\Demo::hi(), "demo");
 }
 
 // --- use function/const + __FUNCTION__/__METHOD__ ---
