@@ -34,6 +34,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `multipart/form-data` parsing -> `$_POST` + `$_FILES` (tmp upload file); added `is_uploaded_file()` / `move_uploaded_file()`.
 - File-backed session persistence (`/tmp/rshp_sessions/<id>.json`) keyed by `RSHPSESSID` cookie; session saved on request end when started.
 - HTTP hardening (minimal): read timeout, method allowlist + `OPTIONS`/`405`, URI length limit (`414`), explicit `Connection: close`, status-text map fixed (no unknown->200).
+- Static file serving: `ETag` (weak) + `If-None-Match` / `If-Modified-Since` -> `304 Not Modified`; `Cache-Control: no-cache`.
+- Request access logging with latency (`[status] METHOD URI 12.3ms`), optional JSON lines via `RSHP_ACCESS_LOG=json`.
+- New CLI: `rshp init [folder]` scaffolds `settings.json`, `public/`, `public/index.rshp`.
 
 ### Deferred (5B)
 - `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).

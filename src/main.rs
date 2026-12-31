@@ -163,6 +163,10 @@ fn main() {
                 process::exit(1);
             }
         }
+        "init" => {
+            let dir = args.get(2).map(|s| s.as_str()).unwrap_or(".");
+            init_project(dir);
+        }
         "--help" | "-h" => print_usage(),
         "--version" | "-V" => print_version(),
         file_path if file_path.ends_with(".rshp") => {
@@ -220,6 +224,25 @@ fn run_file(path: &str) {
     }
 }
 
+fn init_project(dir: &str) {
+    let base = std::path::Path::new(dir);
+    let public = base.join("public");
+    if let Err(e) = fs::create_dir_all(&public) {
+        eprintln!("[Init Error] Gagal membuat folder '{}': {}", public.display(), e);
+        process::exit(1);
+    }
+    let settings = base.join("settings.json");
+    if !settings.exists() {
+        let _ = fs::write(&settings, "{\n  \"mode\": \"serve\",\n  \"server\": { \"host\": \"127.0.0.1\", \"port\": 8080, \"root\": \"public\" }\n}\n");
+    }
+    let index = public.join("index.rshp");
+    if !index.exists() {
+        let _ = fs::write(&index, "<h1>Hello from rshp</h1>\n<p><?rshp echo \"It works!\"; ?></p>\n");
+    }
+    println!("RSHP project initialized at {}", base.display());
+    println!("Run: rshp serve {}", public.display());
+}
+
 fn print_usage() {
     println!("RAD Rust Hypertext Preprocessor (rshp) v{} — EXPERIMENTAL", VERSION);
     println!("Penggunaan:");
@@ -227,6 +250,7 @@ fn print_usage() {
     println!("  rshp <file.rshp>                         Jalan pintas menjalankan file .rshp");
     println!("  rshp serve [folder] [--port 8080]        Jalankan built-in HTTP server");
     println!("  rshp desktop [file.rshp] [opsi...]       Buka file .rshp sebagai Desktop GUI");
+    println!("  rshp init [folder]                       Buat skeleton proyek (settings.json + public/)");
     println!("  rshp --help, -h                          Tampilkan bantuan ini");
     println!("  rshp --version, -V                       Tampilkan versi");
     println!("\nOpsi Desktop (bisa juga diatur via settings.json):");

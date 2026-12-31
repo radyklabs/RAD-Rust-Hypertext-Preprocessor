@@ -91,6 +91,7 @@ pub fn start_background_server(host: &str, port: u16, root_dir: &Path) -> Result
 }
 
 fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(&mut stream);
     let mut request_line = String::new();
@@ -180,7 +181,7 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     };
 
     if !target_file.exists() || !target_file.is_file() {
-        println!("[404] {} {}", method, raw_uri);
+        log_request(&method, &raw_uri, 404, started);
         let body = format!(
             "<h1>404 Not Found</h1><p>File <code>{}</code> tidak ditemukan.</p>",
             raw_path
@@ -257,7 +258,7 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             cookie_header.clone(),
         ) {
             Ok((status, mut headers, body)) => {
-                println!("[{}] {} {}", status, method, raw_uri);
+                log_request(&method, &raw_uri, status, started);
                 if !headers
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
@@ -270,7 +271,7 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
                 send_response(&mut stream, status, &headers, body.as_bytes())?;
             }
             Err(err_msg) => {
-                println!("[500] {} {}", method, raw_uri);
+                log_request(&method, &raw_uri, 500, started);
                 eprintln!("{}", err_msg);
                 let error_html = format!(
                     "<pre style=\"background:#1e1e1e;color:#ff6b6b;padding:16px;border-radius:6px;\">{}</pre>",
@@ -285,16 +286,31 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             }
         }
     } else {
-        println!("[200] {} {} (static)", method, raw_uri);
-        let bytes = fs::read(&target_file)
-            .map_err(|e| format!("Gagal membaca file statis: {}", e))?;
-        let mime = detect_mime_type(ext);
-        send_response(
-            &mut stream,
-            200,
-            &[("Content-Type".to_string(), mime.to_string())],
-            &bytes,
-        )?;
+        let meta = fs::metadata(&target_file).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()).unwrap_or(0);
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let etag = format!("W/\"{}-{}\"", len, mtime);
+        let inm = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("If-None-Match")).map(|(_, v)| v.trim().to_string());
+        let ims = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("If-Modified-Since"))
+            .and_then(|(_, v)| http_date_to_unix(v.trim()));
+        let not_modified = inm.as_deref().map(|v| v == etag).unwrap_or(false) || ims.map(|t| t >= mtime as i64).unwrap_or(false);
+        if not_modified {
+            log_request(&method, &raw_uri, 304, started);
+            send_response(&mut stream, 304, &[("ETag".to_string(), etag), ("Cache-Control".to_string(), "no-cache".to_string())], b"")?;
+        } else {
+            log_request(&method, &raw_uri, 200, started);
+            let bytes = fs::read(&target_file)
+                .map_err(|e| format!("Gagal membaca file statis: {}", e))?;
+            let mime = detect_mime_type(ext);
+            send_response(
+                &mut stream,
+                200,
+                &[("Content-Type".to_string(), mime.to_string()), ("ETag".to_string(), etag), ("Cache-Control".to_string(), "no-cache".to_string())],
+                &bytes,
+            )?;
+        }
     }
 
     Ok(())
@@ -628,6 +644,49 @@ fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn log_request(method: &str, uri: &str, status: u16, started: std::time::Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var("RSHP_ACCESS_LOG").map(|v| v == "json").unwrap_or(false) {
+        println!(
+            "{{\"method\":\"{}\",\"uri\":\"{}\",\"status\":{},\"ms\":{:.2}}}",
+            method.replace('"', "\\\""),
+            uri.replace('"', "\\\""),
+            status,
+            ms
+        );
+    } else {
+        println!("[{status}] {method} {uri} {ms:.1}ms");
+    }
+}
+
+fn http_date_to_unix(s: &str) -> Option<i64> {
+    // IMF-fixdate: "Sun, 06 Nov 1994 08:49:37 GMT"
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 { return None; }
+    let day: i64 = parts[1].parse().ok()?;
+    let month = match parts[2].to_ascii_lowercase().as_str() {
+        "jan"=>1,"feb"=>2,"mar"=>3,"apr"=>4,"may"=>5,"jun"=>6,
+        "jul"=>7,"aug"=>8,"sep"=>9,"oct"=>10,"nov"=>11,"dec"=>12,_=>return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 { return None; }
+    let (h, m, sec): (i64, i64, i64) = (hms[0].parse().ok()?, hms[1].parse().ok()?, hms[2].parse().ok()?);
+    Some(php_mktime_pub(h, m, sec, month, day, year))
+}
+
+fn php_mktime_pub(h: i64, m: i64, s: i64, month: i64, day: i64, year: i64) -> i64 {
+    // days since 1970-01-01 (Howard Hinnant algorithm)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    days * 86400 + h * 3600 + m * 60 + s
+}
+
 fn status_text(code: u16) -> &'static str {
     match code {
         200 => "200 OK",
@@ -678,4 +737,29 @@ fn send_response(
         .flush()
         .map_err(|e| format!("Gagal flush stream: {}", e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_date_parses_epoch() {
+        assert_eq!(http_date_to_unix("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(http_date_to_unix("Fri, 01 Jan 2027 00:00:00 GMT"), Some(1798761600));
+        assert_eq!(http_date_to_unix("garbage"), None);
+    }
+
+    #[test]
+    fn status_text_unknown_is_500() {
+        assert_eq!(status_text(200), "200 OK");
+        assert_eq!(status_text(418), "500 Internal Server Error");
+    }
+
+    #[test]
+    fn resolve_safe_path_blocks_traversal() {
+        let root = std::env::temp_dir();
+        assert!(resolve_safe_path(&root, "/../../etc/passwd").is_none());
+        assert!(resolve_safe_path(&root, "/index.rshp").is_some());
+    }
 }

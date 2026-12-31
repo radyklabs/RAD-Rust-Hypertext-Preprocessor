@@ -140,12 +140,21 @@ rshp hello.rshp
 
 `rshp serve` serves `.rshp` files from a document root (default: `public/`, default entry: `index.rshp`).
 
+Scaffold a starter app:
+
+```bash
+rshp init myapp
+rshp serve myapp/public --port 8080
+```
+
 ```bash
 # serve ./public on http://127.0.0.1:8080
 rshp serve
 
 # explicit root + port + host
 rshp serve ./public --host 127.0.0.1 --port 8080
+# optional JSON access log
+RSHP_ACCESS_LOG=json rshp serve ./public --host 127.0.0.1 --port 8080
 ```
 
 Project config (`settings.json` in working dir or next to the binary) can set defaults:
