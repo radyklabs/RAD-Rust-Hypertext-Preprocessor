@@ -99,6 +99,13 @@ namespace {
     check("__FUNCTION__", C::fnn(), "fnn");
 }
 
+// --- __LINE__ ---
+namespace {
+    $line = __LINE__;
+    check("__LINE__ is int", is_int($line), true);
+    check("__LINE__ > 0", $line > 0, true);
+}
+
 if ($fail === 0) {
     echo "ALL PASS\n";
 } else {

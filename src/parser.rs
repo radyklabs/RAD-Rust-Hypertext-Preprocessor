@@ -1904,6 +1904,7 @@ impl Parser {
                 }
             }
             TokenKind::Identifier(name) => {
+                let line = self.peek().line;
                 self.advance();
                 if self.match_kind(&TokenKind::DoubleColon) {
                     if matches!(self.peek().kind, TokenKind::Variable(_)) {
@@ -1933,6 +1934,8 @@ impl Parser {
                 } else if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
                     Ok(Expr::Call { callee: name, args })
+                } else if name == "__LINE__" {
+                    Ok(Expr::Literal(Literal::Int(line as i64)))
                 } else {
                     Ok(Expr::ConstantAccess(name))
                 }
