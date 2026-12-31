@@ -312,6 +312,7 @@ pub enum Expr {
         subject: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    Throw(Box<Expr>),
     ArrowFn {
         params: Vec<Param>,
         body: Box<Expr>,

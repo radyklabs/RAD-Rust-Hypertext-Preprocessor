@@ -10,6 +10,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 #### Language (Phase 5A, in progress)
 - Nullsafe operator `?->` for property/method access (short-circuits to `null` when left side is `null`).
+- `throw` as expression (`Expr::Throw`) — usable in `??`/`?:`/`match` arms and other expression positions.
+
+### Fixed
+- Throw inside user-defined functions now propagates as catchable exception (`__RADR_THROW__`) instead of being stringified as uncaught.
 
 ## [0.2.0] - 2026-12-31
 

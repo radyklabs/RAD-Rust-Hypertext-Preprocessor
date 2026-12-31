@@ -1,0 +1,31 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) { echo "ok   $label\n"; }
+    else { echo "FAIL $label\n"; $fail = $fail + 1; }
+}
+
+function maybe($v) { return $v ?? throw new Exception("null"); }
+
+check("null-coalesce no throw", maybe(5), 5);
+
+$caught = "no";
+try { maybe(null); } catch (Exception $e) { $caught = $e->getMessage(); }
+check("throw expr caught", $caught, "null");
+
+$val = 0;
+$res = match($val) {
+    0 => "zero",
+    default => throw new Exception("bad"),
+};
+check("match no throw", $res, "zero");
+
+$caught2 = "no";
+try {
+    $x = 1;
+    $r = match($x) { 2 => "two", default => throw new Exception("nope") };
+} catch (Exception $e) { $caught2 = $e->getMessage(); }
+check("match throw expr", $caught2, "nope");
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }

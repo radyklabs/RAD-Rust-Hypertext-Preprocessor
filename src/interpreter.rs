@@ -1531,6 +1531,11 @@ impl Interpreter {
                 }
                 self.call_instance_method(obj_val, method, eval_args)
             }
+            Expr::Throw(inner) => {
+                let exc = self.eval_expr(inner)?;
+                self.pending_exception = Some(exc);
+                Err("__RADR_THROW__".to_string())
+            }
             Expr::StaticAccess { class_name, member } => {
                 let target_class = self.resolve_class_keyword(class_name)?;
                 if let Some(enum_def) = self.enums.get(&target_class) {
@@ -5480,10 +5485,10 @@ impl Interpreter {
                     }
                     ControlFlow::None => Ok(Value::Null),
                     ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
-                    ControlFlow::Throw(err_val) => Err(format!(
-                        "[Uncaught Exception] {}",
-                        err_val.to_radr_string()
-                    )),
+                    ControlFlow::Throw(err_val) => {
+                        self.pending_exception = Some(err_val);
+                        Err("__RADR_THROW__".to_string())
+                    }
                     ControlFlow::Break(_) | ControlFlow::Continue(_) => {
                         Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
                     }
@@ -5506,10 +5511,10 @@ impl Interpreter {
                     ControlFlow::Return(v) => Ok(v),
                     ControlFlow::None => Ok(Value::Null),
                     ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
-                    ControlFlow::Throw(err_val) => Err(format!(
-                        "[Uncaught Exception] {}",
-                        err_val.to_radr_string()
-                    )),
+                    ControlFlow::Throw(err_val) => {
+                        self.pending_exception = Some(err_val);
+                        Err("__RADR_THROW__".to_string())
+                    }
                     ControlFlow::Break(_) | ControlFlow::Continue(_) => {
                         Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
                     }

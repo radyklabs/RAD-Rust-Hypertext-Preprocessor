@@ -1780,6 +1780,11 @@ impl Parser {
                 }
                 Ok(Expr::Variable(name))
             }
+            TokenKind::Throw => {
+                self.advance();
+                let expr = self.parse_expression()?;
+                Ok(Expr::Throw(Box::new(expr)))
+            }
             TokenKind::New => {
                 self.advance();
                 if self.match_kind(&TokenKind::Class) {
@@ -2109,13 +2114,9 @@ impl Parser {
 
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
-            let patterns = if let TokenKind::Identifier(ref id) = self.peek().kind {
-                if id == "default" {
-                    self.advance();
-                    None
-                } else {
-                    Some(self.parse_match_patterns()?)
-                }
+            let patterns = if self.check(&TokenKind::Default) {
+                self.advance();
+                None
             } else {
                 Some(self.parse_match_patterns()?)
             };
