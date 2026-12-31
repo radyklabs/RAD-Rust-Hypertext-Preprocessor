@@ -6,8 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
-No tagged release exists yet, so this entry contains the entire project history to date.
-Scope is frozen pending an explicit release command; nothing here has been promoted to a version.
+## [0.1.0] - 2026-12-31
+
+First tagged release of `rshp`. This entry covers the entire project history to date.
 
 ### Added
 
