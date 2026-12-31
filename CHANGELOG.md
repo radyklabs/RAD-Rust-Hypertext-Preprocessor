@@ -12,6 +12,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Nullsafe operator `?->` for property/method access (short-circuits to `null` when left side is `null`).
 - `throw` as expression (`Expr::Throw`) — usable in `??`/`?:`/`match` arms and other expression positions.
 - Heredoc/nowdoc strings (`<<<LABEL` / `<<<'LABEL'`), with interpolation for heredoc and literal body for nowdoc.
+- Named arguments for user-defined functions, methods, static methods, and constructors (`name: value`, reorder/skip defaults).
 
 ### Fixed
 - Throw inside user-defined functions now propagates as catchable exception (`__RADR_THROW__`) instead of being stringified as uncaught.

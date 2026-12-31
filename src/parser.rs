@@ -1,5 +1,5 @@
 use crate::ast::{
-    ArrayEntry, ArrayPatternEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
+    Arg, ArrayEntry, ArrayPatternEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
     IncludeKind, Literal, MatchArm, MethodDecl, MethodSignature, Param, PropertyDecl, Stmt,
     SwitchCase, TypeHint, UnaryOp, UseImport, Visibility,
 };
@@ -1256,14 +1256,32 @@ impl Parser {
         out
     }
     /// Dipanggil setelah '(' dikonsumsi; mengembalikan argumen sampai ')'.
-    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+    fn parse_call_args(&mut self) -> Result<Vec<Arg>, String> {
         let mut args = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
                 if self.match_kind(&TokenKind::Ellipsis) {
-                    args.push(Expr::Spread(Box::new(self.parse_expression()?)));
+                    args.push(Arg { name: None, value: Expr::Spread(Box::new(self.parse_expression()?)) });
                 } else {
-                    args.push(self.parse_expression()?);
+                    // named arg: identifier ':' expr (but not class-const-like cases; keep conservative)
+                    let named = if let TokenKind::Identifier(name) = self.peek().kind.clone() {
+                        // lookahead: Identifier followed by Colon is a named arg
+                        if matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Colon)) {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(name) = named {
+                        self.advance(); // identifier
+                        self.advance(); // ':'
+                        let value = self.parse_expression()?;
+                        args.push(Arg { name: Some(name), value });
+                    } else {
+                        args.push(Arg { name: None, value: self.parse_expression()? });
+                    }
                 }
                 if !self.match_kind(&TokenKind::Comma) {
                     break;

@@ -274,6 +274,12 @@ pub enum IncludeKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Arg {
+    pub name: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Literal(Literal),
     Variable(String),
@@ -292,14 +298,14 @@ pub enum Expr {
     },
     Call {
         callee: String,
-        args: Vec<Expr>,
+        args: Vec<Arg>,
     },
     /// `"..."` dengan interpolasi: `"Halo $name"` → `[Lit("Halo "), Variable("name")]`.
     InterpolatedString(Vec<Expr>),
     /// `$fn(...)` atau `$obj->prop(...)`
     DynamicCall {
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        args: Vec<Arg>,
     },
     Spread(Box<Expr>),
     ConstantAccess(String),
@@ -334,7 +340,7 @@ pub enum Expr {
     Clone(Box<Expr>),
     New {
         class_name: String,
-        args: Vec<Expr>,
+        args: Vec<Arg>,
     },
     AnonymousClass {
         parent: Option<String>,
@@ -349,7 +355,7 @@ pub enum Expr {
     MethodCall {
         object: Box<Expr>,
         method: String,
-        args: Vec<Expr>,
+        args: Vec<Arg>,
     },
     NullsafeMemberAccess {
         object: Box<Expr>,
@@ -358,7 +364,7 @@ pub enum Expr {
     NullsafeMethodCall {
         object: Box<Expr>,
         method: String,
-        args: Vec<Expr>,
+        args: Vec<Arg>,
     },
     StaticAccess {
         class_name: String,
@@ -367,7 +373,7 @@ pub enum Expr {
     StaticCall {
         class_name: String,
         method: String,
-        args: Vec<Expr>,
+        args: Vec<Arg>,
     },
     Isset(Vec<Expr>),
     Empty(Box<Expr>),

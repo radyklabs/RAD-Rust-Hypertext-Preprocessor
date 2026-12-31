@@ -1,5 +1,5 @@
 use crate::ast::{
-    BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, Param,
+    Arg, BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, Param,
     PropertyDecl, Stmt, TypeHint, UnaryOp, Visibility,
 };
 use crate::lexer::Lexer;
@@ -1412,11 +1412,17 @@ impl Interpreter {
             }
             Expr::Call { callee, args } => self.eval_call(callee, args),
             Expr::New { class_name, args } => {
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
                 let class_name = self.resolve_class_name(class_name);
+                let eval_args = if Self::has_named_args(args) {
+                    let params = self.find_method_in_hierarchy(&class_name, "__construct")
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 self.instantiate_class(&class_name, eval_args)
             }
             Expr::AnonymousClass { parent, interfaces, properties, methods } => {
@@ -1506,10 +1512,18 @@ impl Interpreter {
                 args,
             } => {
                 let obj_val = self.eval_expr(object)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    // resolve named args against method signature
+                    let class_name = match &obj_val { Value::Object(o)=>o.borrow().class_name.clone(), Value::EnumCase(ec)=>ec.enum_name.clone(), _=>"".to_string() };
+                    let params = self.find_method_in_hierarchy(&class_name, method)
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 if let Value::EnumCase(ref ec) = obj_val {
                     return self.call_enum_instance_method(ec, method, eval_args);
                 }
@@ -1522,10 +1536,17 @@ impl Interpreter {
             } => {
                 let obj_val = self.eval_expr(object)?;
                 if matches!(obj_val, Value::Null) { return Ok(Value::Null); }
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    let class_name = match &obj_val { Value::Object(o)=>o.borrow().class_name.clone(), Value::EnumCase(ec)=>ec.enum_name.clone(), _=>"".to_string() };
+                    let params = self.find_method_in_hierarchy(&class_name, method)
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 if let Value::EnumCase(ref ec) = obj_val {
                     return self.call_enum_instance_method(ec, method, eval_args);
                 }
@@ -1560,10 +1581,16 @@ impl Interpreter {
                 args,
             } => {
                 let target_class = self.resolve_class_keyword(class_name)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    let params = self.find_method_in_hierarchy(&target_class, method)
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 if self.enums.contains_key(&target_class) {
                     return self.call_enum_static_method(&target_class, method, eval_args);
                 }
@@ -1857,8 +1884,12 @@ impl Interpreter {
     }
 
     /// Evaluasi satu argumen; ekspansi `...$arr` menjadi argumen individual.
-    fn push_args(&mut self, arg_expr: &Expr, out: &mut Vec<Value>) -> Result<(), String> {
-        if let Expr::Spread(inner) = arg_expr {
+    fn push_args(&mut self, arg: &Arg, out: &mut Vec<Value>) -> Result<(), String> {
+        if arg.name.is_some() {
+            // named args are resolved in bind_params/eval_call_named; should not reach here
+            return Err("[Runtime Error] Named argument tidak didukung di konteks ini".to_string());
+        }
+        if let Expr::Spread(inner) = &arg.value {
             let val = self.eval_expr(inner)?;
             match val {
                 Value::Array(arr) => out.extend(arr.entries.into_iter().map(|(_, v)| v)),
@@ -1866,11 +1897,55 @@ impl Interpreter {
             }
             return Ok(());
         }
-        out.push(self.eval_expr(arg_expr)?);
+        out.push(self.eval_expr(&arg.value)?);
         Ok(())
     }
 
-    fn eval_call(&mut self, callee: &str, arg_exprs: &[Expr]) -> Result<Value, String> {
+    fn eval_arg_value(&mut self, arg: &Arg) -> Result<Value, String> {
+        if let Expr::Spread(_) = &arg.value {
+            return Err("[Runtime Error] Spread tidak valid di posisi ini".to_string());
+        }
+        self.eval_expr(&arg.value)
+    }
+
+    fn has_named_args(args: &[Arg]) -> bool {
+        args.iter().any(|a| a.name.is_some())
+    }
+
+    fn eval_call(&mut self, callee: &str, arg_exprs: &[Arg]) -> Result<Value, String> {
+        if Self::has_named_args(arg_exprs) {
+            let resolved = self.resolve_function_name(callee);
+            // builtin with named args not supported
+            let func_val_opt = self.functions.get(&resolved).cloned().or_else(|| self.functions.get(callee).cloned());
+            if let Some(func_val) = func_val_opt {
+                let params = match &func_val {
+                    Value::UserFunction { params, .. } => params.clone(),
+                    Value::Closure { params, .. } => params.clone(),
+                    Value::ArrowFn { params, .. } => params.clone(),
+                    _ => return Err(format!("[Runtime Error] Named arguments tidak didukung untuk callable '{}'", callee)),
+                };
+                let args = self.resolve_call_args(&params, arg_exprs)?;
+                self.function_stack.push(resolved.clone());
+                let r = self.invoke_callable(func_val, args);
+                self.function_stack.pop();
+                return r;
+            }
+            // could be variable callable
+            if let Ok(v) = self.get_var(callee) {
+                let params = match &v {
+                    Value::UserFunction { params, .. } => params.clone(),
+                    Value::Closure { params, .. } => params.clone(),
+                    Value::ArrowFn { params, .. } => params.clone(),
+                    _ => return Err(format!("[Runtime Error] Named arguments tidak didukung untuk callable '{}'", callee)),
+                };
+                let args = self.resolve_call_args(&params, arg_exprs)?;
+                self.function_stack.push(callee.to_string());
+                let r = self.invoke_callable(v, args);
+                self.function_stack.pop();
+                return r;
+            }
+            return Err(format!("[Runtime Error] Named arguments tidak didukung untuk builtin/function '{}'", callee));
+        }
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg_expr in arg_exprs {
             self.push_args(arg_expr, &mut args)?;
@@ -1879,7 +1954,7 @@ impl Interpreter {
         if let Some(res) = self.call_builtin(callee, &mut args)? {
             // by-ref write-back: parse_str($str, $arr) writes the result array
             if callee == "parse_str"
-                && let Some(Expr::Variable(vname)) = arg_exprs.get(1)
+                && let Some(Arg { name: None, value: Expr::Variable(vname) }) = arg_exprs.get(1)
             {
                 self.set_var(vname, res.clone());
             }
@@ -1889,13 +1964,13 @@ impl Interpreter {
                 "array_push" | "array_pop" | "array_shift" | "array_unshift"
                     | "sort" | "rsort" | "asort" | "ksort" | "usort"
                     | "array_splice"
-            ) && let Some(Expr::Variable(vname)) = arg_exprs.first()
+            ) && let Some(Arg { name: None, value: Expr::Variable(vname) }) = arg_exprs.first()
             {
                 self.set_var(vname, args[0].clone());
             }
             // by-ref write-back: preg_match / preg_match_all matches arg
             if matches!(callee, "preg_match" | "preg_match_all")
-                && let Some(Expr::Variable(vname)) = arg_exprs.get(2)
+                && let Some(Arg { name: None, value: Expr::Variable(vname) }) = arg_exprs.get(2)
             {
                 self.set_var(vname, args[2].clone());
             }
@@ -5279,6 +5354,75 @@ impl Interpreter {
     }
 
     /// Bind parameter (default + variadic) ke scope baru.
+    fn resolve_call_args(&mut self, params: &[Param], args: &[Arg]) -> Result<Vec<Value>, String> {
+        let mut out: Vec<Option<Value>> = vec![None; params.len()];
+        let mut positional_idx = 0usize;
+        let mut saw_named = false;
+        for arg in args {
+            if let Some(name) = &arg.name {
+                saw_named = true;
+                let mut found = None;
+                for (i, p) in params.iter().enumerate() {
+                    if &p.name == name {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = found else {
+                    return Err(format!("[Runtime Error] Named argument '${}' tidak cocok dengan parameter manapun", name));
+                };
+                if out[i].is_some() {
+                    return Err(format!("[Runtime Error] Argumen '{}' diberikan lebih dari sekali", name));
+                }
+                out[i] = Some(self.eval_arg_value(arg)?);
+            } else {
+                if saw_named {
+                    return Err("[Runtime Error] Argumen posisional tidak boleh setelah named argument".to_string());
+                }
+                // spread handled separately by caller for simple cases; here treat as positional
+                if let Expr::Spread(inner) = &arg.value {
+                    let val = self.eval_expr(inner)?;
+                    match val {
+                        Value::Array(arr) => {
+                            for (_, v) in arr.entries {
+                                if positional_idx >= out.len() {
+                                    // extra args for variadic handled by caller
+                                    out.push(Some(v));
+                                } else {
+                                    out[positional_idx] = Some(v);
+                                }
+                                positional_idx += 1;
+                            }
+                        }
+                        other => {
+                            if positional_idx >= out.len() { out.push(Some(other)); } else { out[positional_idx] = Some(other); }
+                            positional_idx += 1;
+                        }
+                    }
+                } else {
+                    if positional_idx < out.len() {
+                        out[positional_idx] = Some(self.eval_arg_value(arg)?);
+                    } else {
+                        out.push(Some(self.eval_arg_value(arg)?));
+                    }
+                    positional_idx += 1;
+                }
+            }
+        }
+        // fill defaults
+        let mut final_args: Vec<Value> = Vec::with_capacity(out.len());
+        for (i, v) in out.into_iter().enumerate() {
+            if let Some(val) = v { final_args.push(val); }
+            else if let Some(p) = params.get(i) {
+                if let Some(def) = &p.default { final_args.push(self.eval_expr(def)?); }
+                else { final_args.push(Value::Null); }
+            } else {
+                final_args.push(Value::Null);
+            }
+        }
+        Ok(final_args)
+    }
+
     fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &mut HashMap<String, Value>) -> Result<(), String> {
         let mut idx = 0;
         for p in params {
