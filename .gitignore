@@ -9,3 +9,5 @@
 
 /public/*
 !/public/index.rshp
+!/public/logic.rshp
+.DS_Store

@@ -1,0 +1,43 @@
+<?rshp
+$name = "World";
+$version = "1.0";
+
+echo "=== String Interpolation ===<br/>";
+echo "Hello, $name! Version: $version<br/>";
+echo "Math: ${10 + 5} = " . (10 + 5) . "<br/>";
+echo "Complex: ${strtoupper($name)} = " . strtoupper($name) . "<br/>";
+
+echo "<br/>=== String Functions ===<br/>";
+
+$haystack = "Hello World";
+$needle = "World";
+$pos = strpos($haystack, $needle);
+echo "strpos('$haystack', '$needle') = $pos<br/>";
+
+$pos = strrpos("hello world", "o");
+echo "strrpos('hello world', 'o') = $pos<br/>";
+
+$pos = stripos("Hello WORLD", "world");
+echo "stripos('Hello WORLD', 'world') = $pos<br/>";
+
+echo "substr('Hello World', 6) = " . substr($haystack, 6) . "<br/>";
+echo "substr('Hello World', 0, 5) = " . substr($haystack, 0, 5) . "<br/>";
+echo "substr('Hello World', -5) = " . substr($haystack, -5) . "<br/>";
+
+echo "str_contains('$haystack', 'World') = " . (str_contains($haystack, "World") ? "true" : "false") . "<br/>";
+echo "str_contains('$haystack', 'xyz') = " . (str_contains($haystack, "xyz") ? "true" : "false") . "<br/>";
+
+echo "str_starts_with('$haystack', 'Hello') = " . (str_starts_with($haystack, "Hello") ? "true" : "false") . "<br/>";
+echo "str_starts_with('$haystack', 'World') = " . (str_starts_with($haystack, "World") ? "true" : "false") . "<br/>";
+
+echo "str_ends_with('$haystack', 'World') = " . (str_ends_with($haystack, "World") ? "true" : "false") . "<br/>";
+echo "str_ends_with('$haystack', 'Hello') = " . (str_ends_with($haystack, "Hello") ? "true" : "false") . "<br/>";
+
+$html = "<b>Hello & World</b>";
+echo "htmlspecialchars('$html') = " . htmlspecialchars($html) . "<br/>";
+
+$html = "<b>Bold</b> and <i>italic</i>";
+echo "strip_tags('$html') = " . strip_tags($html) . "<br/>";
+echo "strip_tags('$html', '&lt;b>') = " . strip_tags($html, "<b>") . "<br/>";
+
+echo "<br/>=== All tests completed ===<br/>";

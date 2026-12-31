@@ -2,6 +2,7 @@ use crate::interpreter::Interpreter;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::value::{ArrayKey, RadrArray, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -285,9 +286,17 @@ fn execute_radr_web(
     interpreter.set_global("_POST", Value::Array(post_vars));
     interpreter.set_global("_REQUEST", Value::Array(request_vars));
     interpreter.set_global("_SERVER", Value::Array(server_vars));
+    interpreter.set_global("_SESSION", Value::Array(RadrArray::new()));
 
     match interpreter.run(&ast) {
-        Ok(output) => Ok((interpreter.response_status, interpreter.response_headers, output)),
+        Ok(output) => {
+            // persist $_SESSION back to session store
+            if interpreter.session_started && let Some(ref id) = interpreter.session_id && let Ok(Value::Array(arr)) = interpreter.get_var("_SESSION") {
+                let map: HashMap<String, Value> = arr.entries.into_iter().map(|(k,v)| match k { ArrayKey::Str(s)=>(s,v), ArrayKey::Int(i)=>(i.to_string(),v) }).collect();
+                interpreter.session_data.insert(id.clone(), map);
+            }
+            Ok((interpreter.response_status, interpreter.response_headers, output))
+        }
         Err(e) if e == "__RADR_EXIT__" => Ok((
             interpreter.response_status,
             interpreter.response_headers,

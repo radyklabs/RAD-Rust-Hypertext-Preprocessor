@@ -1,0 +1,5 @@
+<?rshp
+if ($_GET["nama"] != null) {
+    $pengunjung = $_GET["nama"];
+}
+?>

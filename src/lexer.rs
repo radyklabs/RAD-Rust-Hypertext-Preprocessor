@@ -6,7 +6,8 @@ pub enum TokenKind {
     // Literal & Identifier
     Variable(String),   // $nama (disimpan tanpa tanda $)
     Identifier(String), // nama fungsi, konstanta, dll.
-    StringLit(String),  // "teks" atau 'teks'
+    StringLit(String),           // "teks" atau 'teks'
+    InterpolatedString(String), // "..." dengan interpolasi $var / ${expr}
     IntLit(i64),        // 42
     FloatLit(f64),      // 3.14
 
@@ -16,7 +17,16 @@ pub enum TokenKind {
     Else,
     ElseIf,
     While,
+    For,
     ForEach,
+    Do,
+    Switch,
+    Default,
+    Break,
+    Continue,
+    Unset,
+    Const,
+    Global,
     As,
     Function,
     Fn,
@@ -37,6 +47,24 @@ pub enum TokenKind {
     Private,
     Protected,
     Static,
+    Abstract,
+    Final,
+    Readonly,
+    Declare,
+    Clone,
+    IntType,
+    FloatType,
+    StringType,
+    BoolType,
+    ArrayType,
+    ObjectType,
+    CallableType,
+    MixedType,
+    VoidType,
+    NeverType,
+    SelfType,
+    #[allow(dead_code)]
+    QuestionMark,
     ThinArrow,   // ->
     DoubleColon, // ::
     Interface,
@@ -69,6 +97,7 @@ pub enum TokenKind {
     Increment,    // ++
     Decrement,    // --
     Instanceof,   // instanceof
+    Ellipsis,     // ...
 
     // Operator & Simbol
     Assign,       // =
@@ -113,7 +142,8 @@ pub struct Lexer {
     chars: Vec<char>,
     pos: usize,
     line: usize,
-    in_code: bool,
+    pub in_code: bool,
+    pending_tokens: Vec<Token>,
 }
 
 impl Lexer {
@@ -123,6 +153,7 @@ impl Lexer {
             pos: 0,
             line: 1,
             in_code: false, // Dimulai dari mode HTML seperti PHP
+            pending_tokens: Vec::new(),
         }
     }
 
@@ -130,6 +161,11 @@ impl Lexer {
         let mut tokens = Vec::new();
 
         while !self.is_at_end() {
+            // Flush pending tokens (misal: `Dollar` dari interpolasi).
+            while let Some(pending) = self.pending_tokens.pop() {
+                tokens.push(pending);
+            }
+
             if !self.in_code {
                 if let Some(html_token) = self.read_raw_html() {
                     tokens.push(html_token);
@@ -156,6 +192,11 @@ impl Lexer {
                 let token = self.read_code_token()?;
                 tokens.push(token);
             }
+        }
+
+        // Flush pending tokens terakhir.
+        while let Some(pending) = self.pending_tokens.pop() {
+            tokens.push(pending);
         }
 
         tokens.push(Token {
@@ -273,7 +314,9 @@ impl Lexer {
                 }
             }
             '.' => {
-                if self.match_char('=') {
+                if self.match_str("..") {
+                    TokenKind::Ellipsis
+                } else if self.match_char('=') {
                     TokenKind::DotEqual
                 } else {
                     TokenKind::Dot
@@ -392,7 +435,17 @@ impl Lexer {
             "else" => TokenKind::Else,
             "elseif" => TokenKind::ElseIf,
             "while" => TokenKind::While,
+            "for" => TokenKind::For,
             "foreach" => TokenKind::ForEach,
+            "do" => TokenKind::Do,
+            "switch" => TokenKind::Switch,
+            "case" => TokenKind::Case,
+            "default" => TokenKind::Default,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
+            "unset" => TokenKind::Unset,
+            "const" => TokenKind::Const,
+            "global" => TokenKind::Global,
             "as" => TokenKind::As,
             "function" => TokenKind::Function,
             "fn" => TokenKind::Fn,
@@ -413,12 +466,27 @@ impl Lexer {
             "private" => TokenKind::Private,
             "protected" => TokenKind::Protected,
             "static" => TokenKind::Static,
+            "abstract" => TokenKind::Abstract,
+            "final" => TokenKind::Final,
+            "readonly" => TokenKind::Readonly,
+            "declare" => TokenKind::Declare,
+            "clone" => TokenKind::Clone,
+            "int" => TokenKind::IntType,
+            "float" => TokenKind::FloatType,
+            "string" => TokenKind::StringType,
+            "bool" => TokenKind::BoolType,
+            "array" => TokenKind::ArrayType,
+            "object" => TokenKind::ObjectType,
+            "callable" => TokenKind::CallableType,
+            "mixed" => TokenKind::MixedType,
+            "void" => TokenKind::VoidType,
+            "never" => TokenKind::NeverType,
+            "self" => TokenKind::SelfType,
             "interface" => TokenKind::Interface,
             "implements" => TokenKind::Implements,
             "trait" => TokenKind::Trait,
             "use" => TokenKind::Use,
             "enum" => TokenKind::Enum,
-            "case" => TokenKind::Case,
             "try" => TokenKind::Try,
             "catch" => TokenKind::Catch,
             "finally" => TokenKind::Finally,
@@ -467,39 +535,114 @@ impl Lexer {
         }
     }
 
+    /// Tokenisasi string: single-quote literal murni; double-quote mendukung
+    /// interpolasi `$var` — string menjadi `InterpolatedString`.
     fn read_string(&mut self, quote: char) -> Result<TokenKind, String> {
         let start_line = self.line;
-        let mut value = String::new();
+        let value = String::new();
+        let mut parts: Vec<String> = Vec::new();
+        let mut current_literal = String::new();
 
-        while let Some(c) = self.advance() {
+        loop {
+            let c = match self.advance() {
+                Some(c) => c,
+                None => {
+                    return Err(format!(
+                        "[Lexer Error] Baris {}: String belum ditutup",
+                        start_line
+                    ))
+                }
+            };
+
             if c == quote {
-                return Ok(TokenKind::StringLit(value));
+                if !current_literal.is_empty() {
+                    parts.push(current_literal);
+                }
+                if parts.is_empty() {
+                    return Ok(TokenKind::StringLit(value));
+                }
+                // String dengan interpolasi: gabungkan semua bagian
+                let full = parts.join("");
+                return Ok(TokenKind::InterpolatedString(full));
             }
+
             if c == '\\' {
                 if let Some(escaped) = self.advance() {
                     match escaped {
-                        'n' => value.push('\n'),
-                        'r' => value.push('\r'),
-                        't' => value.push('\t'),
-                        '\\' => value.push('\\'),
-                        '\'' => value.push('\''),
-                        '"' => value.push('"'),
-                        '$' => value.push('$'),
+                        'n' => current_literal.push('\n'),
+                        'r' => current_literal.push('\r'),
+                        't' => current_literal.push('\t'),
+                        '\\' => current_literal.push('\\'),
+                        '\'' => current_literal.push('\''),
+                        '"' => current_literal.push('"'),
+                        '$' => current_literal.push('$'),
                         other => {
-                            value.push('\\');
-                            value.push(other);
+                            current_literal.push('\\');
+                            current_literal.push(other);
                         }
                     }
                 }
-            } else {
-                value.push(c);
+                continue;
             }
-        }
 
-        Err(format!(
-            "[Lexer Error] Baris {}: String belum ditutup",
-            start_line
-        ))
+            // Interpolasi hanya berlaku untuk string double-quote: `$` diikuti
+            // identifier (variabel) atau `{` (ekspresi).
+            if quote == '"' && c == '$' {
+                let next = self.peek();
+                if next.is_some_and(Self::is_ident_start) {
+                    // Simpan literal saat ini
+                    if !current_literal.is_empty() {
+                        parts.push(current_literal);
+                        current_literal = String::new();
+                    }
+                    // Baca nama variabel
+                    let mut name = String::new();
+                    name.push('$');
+                    while let Some(c) = self.peek() {
+                        if Self::is_ident_continue(c) {
+                            name.push(self.advance().unwrap());
+                        } else {
+                            break;
+                        }
+                    }
+                    parts.push(name);
+                    continue;
+                } else if next == Some('{') {
+                    // Simpan literal saat ini
+                    if !current_literal.is_empty() {
+                        parts.push(current_literal);
+                        current_literal = String::new();
+                    }
+                    // Baca ekspresi di dalam `${...}`
+                    self.advance(); // consume '{'
+                    let mut expr = String::new();
+                    let mut depth = 1;
+                    while let Some(c) = self.advance() {
+                        if c == '{' {
+                            depth += 1;
+                        } else if c == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        expr.push(c);
+                    }
+                    if depth != 0 {
+                        return Err(format!(
+                            "[Lexer Error] Baris {}: Interpolasi '{{ }}' belum ditutup",
+                            self.line
+                        ));
+                    }
+                    parts.push(format!("${{EXPR:{}}}", expr));
+                    continue;
+                }
+                current_literal.push('$');
+                continue;
+            }
+
+            current_literal.push(c);
+        }
     }
 
     fn skip_whitespace_and_comments(&mut self) {
@@ -587,11 +730,11 @@ impl Lexer {
         true
     }
 
-    fn is_ident_start(c: char) -> bool {
+    pub fn is_ident_start(c: char) -> bool {
         c.is_ascii_alphabetic() || c == '_'
     }
 
-    fn is_ident_continue(c: char) -> bool {
+    pub fn is_ident_continue(c: char) -> bool {
         c.is_ascii_alphanumeric() || c == '_'
     }
 }

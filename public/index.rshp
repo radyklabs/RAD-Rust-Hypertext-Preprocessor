@@ -4,9 +4,7 @@
 <body>
 <?rshp
 $pengunjung = "Tamu";
-if ($_GET["nama"] != null) {
-    $pengunjung = $_GET["nama"];
-}
+include 'logic.rshp';
 ?>
     <h1>Halo, <?rshp echo $pengunjung; ?>!</h1>
     <p>Metode HTTP: <?rshp echo $_SERVER["REQUEST_METHOD"]; ?></p>

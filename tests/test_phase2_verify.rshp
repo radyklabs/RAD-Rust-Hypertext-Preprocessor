@@ -1,0 +1,137 @@
+<?rshp
+// Phase 2 verification: every construct listed in docs/ROADMAP.md Phase 2.
+
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+// --- String replace/clean ---
+check("str_replace", str_replace("l", "x", "hello"), "hexxo");
+check("str_ireplace", str_ireplace("HeLLo", "hi", "say hello"), "say hi");
+check("ltrim mask", ltrim("xxhixx", "x"), "hixx");
+check("rtrim mask", rtrim("hixx", "x"), "hi");
+check("str_pad left", str_pad("hi", 6, "ab", STR_PAD_LEFT), "ababhi");
+check("str_pad both", str_pad("hi", 7, "ab", STR_PAD_BOTH), "abhiaba");
+check("str_repeat", str_repeat("ab", 3), "ababab");
+check("nl2br", nl2br("a\nb"), "a<br />\nb");
+check("htmlspecialchars_decode", htmlspecialchars_decode("&lt;b&gt;"), "<b>");
+
+// --- String format ---
+check("sprintf", sprintf("%s has %d items", "bag", 3), "bag has 3 items");
+check("sprintf zero pad", sprintf("%05d", 42), "00042");
+check("sprintf precision", sprintf("%.2f", 3.14159), "3.14");
+check("number_format", number_format(1234567.891, 2), "1,234,567.89");
+check("number_format custom", number_format(42.5, 1, ",", "."), "42,5");
+check("http_build_query", http_build_query(["a" => "x y", "b" => 1]), "a=x+y&b=1");
+
+// --- Array mutation ---
+$a = [1, 2]; array_push($a, 3); check("array_push", $a, [1, 2, 3]);
+$b = [1, 2, 3]; check("array_pop", array_pop($b), 3); check("array_pop after", $b, [1, 2]);
+$c = [10, 20]; check("array_shift", array_shift($c), 10); check("array_shift after", $c, [20]);
+$d = [2, 3]; array_unshift($d, 1); check("array_unshift", $d, [1, 2, 3]);
+$e = [3, 1, 2]; sort($e); check("sort", $e, [1, 2, 3]);
+$f = [3, 1, 2]; rsort($f); check("rsort", $f, [3, 2, 1]);
+$g = ["b" => 2, "a" => 1]; asort($g); check("asort first val", $g["a"], 1);
+$h = ["b" => 2, "a" => 1]; ksort($h); check("ksort first val", $h["a"], 1);
+$i = [3, 1, 2]; usort($i, function($x, $y){ return $y - $x; }); check("usort", $i, [3, 2, 1]);
+
+// --- Array merge/slice/search ---
+check("merge", array_merge([1, 2], ["a" => 3]), [1, 2, "a" => 3]);
+check("combine", array_combine(["a", "b"], [1, 2])["b"], 2);
+check("slice", array_slice([1, 2, 3, 4], 1, 2), [2, 3]);
+$x = [1, 2, 3, 4]; $r = array_splice($x, 1, 2, [9, 8]); check("splice removed", $r, [2, 3]); check("splice arr", $x, [1, 9, 8, 4]);
+check("chunk", array_chunk([1, 2, 3], 2)[1][0], 3);
+check("column", array_column([["id" => 1], ["id" => 2]], "id"), [1, 2]);
+check("unique", count(array_unique([1, "1", 2])), 2);
+check("reverse", array_reverse([1, 2, 3]), [3, 2, 1]);
+check("flip", array_flip(["a" => 1, "b" => 2])[2], "b");
+$d = array_diff([1, 2, 3], [2]);
+check("diff count", count($d), 2);
+check("diff val 0", $d[0], 1);
+check("diff val 2", $d[2], 3);
+$x = array_intersect([1, 2, 3], [2, 3, 4]);
+check("intersect count", count($x), 2);
+check("intersect val 1", $x[1], 2);
+check("intersect val 2", $x[2], 3);
+check("key_exists", array_key_exists("a", ["a" => 1]), true);
+check("search", array_search(20, ["a" => 10, "b" => 20]), "b");
+check("reduce", array_reduce([1, 2, 3], function($c, $v){ return $c + $v; }, 0), 6);
+extract(["x" => 42]); check("extract", $x, 42);
+$aa = 1; $bb = 2; $c = compact("aa", "bb"); check("compact", $c["bb"], 2);
+
+// --- Math/encoding ---
+check("abs", abs(-5), 5);
+check("ceil", ceil(1.2), 2.0);
+check("floor", floor(1.8), 1.0);
+check("round", round(3.456, 2), 3.46);
+check("min", min([3, 1, 2]), 1);
+check("max", max(3, 9, 2), 9);
+check("pow", pow(2, 10), 1024);
+check("sqrt", sqrt(9.0), 3.0);
+check("base64", base64_decode(base64_encode("hello")), "hello");
+check("urlencode", urldecode(urlencode("a b+c")), "a b+c");
+check("bin2hex", bin2hex("AB"), "4142");
+check("md5", md5(""), "d41d8cd98f00b204e9800998ecf8427e");
+check("sha1", sha1(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+check("hash sha256", hash("sha256", ""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+$ph = password_hash("secret", "default");
+check("password_verify", password_verify("secret", $ph), true);
+check("password_verify wrong", password_verify("nope", $ph), false);
+check("uniqid prefix", substr(uniqid("p"), 0, 1), "p");
+
+// --- Date/time ---
+check("date epoch", date("Y-m-d", 0), "1970-01-01");
+check("gmdate", gmdate("H:i:s", 3661), "01:01:01");
+check("mktime epoch", mktime(0, 0, 0, 1, 1, 1970), 0);
+check("strtotime rel", strtotime("+1 day", 0), 86400);
+check("version_compare", version_compare("1.2", "1.10", "<"), true);
+
+// --- URL/env/debug ---
+putenv("RSHP_T=ok"); check("getenv", getenv("RSHP_T"), "ok");
+check("parse_url host", parse_url("https://u:p@example.com:8080/a?b=1#f", 1), "example.com");
+check("parse_url port", parse_url("https://u:p@example.com:8080/a?b=1#f", 2), 8080);
+check("dirname", dirname("/a/b/c.txt"), "/a/b");
+check("basename", basename("/a/b/c.txt"), "c.txt");
+check("pathinfo", pathinfo("/a/b/c.txt", 4), "txt");
+check("var_export", var_export(["a" => 1], true), "array (\n  'a' => 1,\n)");
+
+// --- Regex ---
+check("preg_match", preg_match("/^hello/", "hello world"), 1);
+check("preg_match no", preg_match("/^bye/", "hello world"), 0);
+check("preg_replace", preg_replace("/l/", "x", "hello"), "hexxo");
+check("preg_split", count(preg_split("/,/", "a,b,c")), 3);
+
+// --- Filesystem ---
+$dir = "/tmp/rshp_p2_verify";
+@mkdir($dir, 0777, true);
+$p = $dir . "/a.txt";
+check("file_put_contents", file_put_contents($p, "hello"), 5);
+check("file_get_contents", file_get_contents($p), "hello");
+check("is_readable", is_readable($p), true);
+check("is_writable", is_writable($p), true);
+check("copy", copy($p, $dir . "/b.txt"), true);
+check("copy content", file_get_contents($dir . "/b.txt"), "hello");
+check("rename", rename($dir . "/b.txt", $dir . "/c.txt"), true);
+check("scandir", in_array("c.txt", scandir($dir)), true);
+check("glob", count(glob($dir . "/*.txt")) >= 1, true);
+check("unlink", unlink($dir . "/a.txt"), true);
+check("unlink c", unlink($dir . "/c.txt"), true);
+check("rmdir", rmdir($dir), true);
+
+// --- Session ---
+check("session_start", session_start(), true);
+check("session_id set", session_id() !== null, true);
+check("session_destroy", session_destroy(), true);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

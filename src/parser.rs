@@ -1,6 +1,7 @@
 use crate::ast::{
-    ArrayEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr, IncludeKind, Literal, MatchArm,
-    MethodDecl, MethodSignature, PropertyDecl, Stmt, UnaryOp,
+    ArrayEntry, ArrayPatternEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
+    IncludeKind, Literal, MatchArm, MethodDecl, MethodSignature, Param, PropertyDecl, Stmt,
+    SwitchCase, TypeHint, UnaryOp, Visibility,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -36,9 +37,31 @@ impl Parser {
             TokenKind::Echo => self.parse_echo(),
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
+            TokenKind::Do => self.parse_do_while(),
+            TokenKind::For => self.parse_for(),
             TokenKind::ForEach => self.parse_foreach(),
+            TokenKind::Switch => self.parse_switch(),
+            TokenKind::Break => self.parse_break_continue(true),
+            TokenKind::Continue => self.parse_break_continue(false),
+            TokenKind::Unset => self.parse_unset(),
+            TokenKind::Const => self.parse_const(),
+            TokenKind::Global => self.parse_global(),
             TokenKind::Function => self.parse_function(),
             TokenKind::Return => self.parse_return(),
+            TokenKind::Declare => self.parse_declare(),
+            TokenKind::Abstract | TokenKind::Final | TokenKind::Readonly => {
+                let mut is_abstract = false;
+                let mut is_final = false;
+                let mut is_readonly = false;
+                loop {
+                    if self.match_kind(&TokenKind::Abstract) { is_abstract = true; continue; }
+                    if self.match_kind(&TokenKind::Final) { is_final = true; continue; }
+                    if self.match_kind(&TokenKind::Readonly) { is_readonly = true; continue; }
+                    break;
+                }
+                self.expect(&TokenKind::Class, "Diharapkan 'class' setelah modifier class")?;
+                self.parse_class_with_modifiers(is_abstract, is_final, is_readonly)
+            }
             TokenKind::Class => self.parse_class(),
             TokenKind::Interface => self.parse_interface(),
             TokenKind::Trait => self.parse_trait(),
@@ -103,6 +126,184 @@ impl Parser {
         Ok(Stmt::While { condition, body })
     }
 
+    fn parse_do_while(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'do'
+        let body = self.parse_block()?;
+        self.expect(&TokenKind::While, "Diharapkan 'while' setelah blok 'do'")?;
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'while'")?;
+        let condition = self.parse_expression()?;
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah kondisi 'while'")?;
+        self.consume_semicolon()?;
+        Ok(Stmt::DoWhile { body, condition })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'for'
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'for'")?;
+
+        let init = self.parse_expr_list_until(&TokenKind::Semicolon)?;
+        self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah inisialisasi 'for'")?;
+
+        let condition = if self.check(&TokenKind::Semicolon) {
+            None
+        } else {
+            Some(self.parse_expression()?)
+        };
+        self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah kondisi 'for'")?;
+
+        let update = self.parse_expr_list_until(&TokenKind::RParen)?;
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah header 'for'")?;
+
+        let body = self.parse_block()?;
+        Ok(Stmt::For {
+            init,
+            condition,
+            update,
+            body,
+        })
+    }
+
+    fn parse_expr_list_until(&mut self, terminator: &TokenKind) -> Result<Vec<Expr>, String> {
+        let mut exprs = Vec::new();
+        if self.check(terminator) {
+            return Ok(exprs);
+        }
+        loop {
+            exprs.push(self.parse_expression()?);
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(exprs)
+    }
+
+    fn parse_switch(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'switch'
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'switch'")?;
+        let subject = self.parse_expression()?;
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah subjek 'switch'")?;
+        self.expect(&TokenKind::LBrace, "Diharapkan '{' pembuka 'switch'")?;
+
+        let mut cases: Vec<SwitchCase> = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            let patterns = if self.match_kind(&TokenKind::Case) {
+                let expr = self.parse_expression()?;
+                self.expect(&TokenKind::Colon, "Diharapkan ':' setelah 'case'")?;
+                Some(vec![expr])
+            } else if self.match_kind(&TokenKind::Default) {
+                self.expect(&TokenKind::Colon, "Diharapkan ':' setelah 'default'")?;
+                None
+            } else {
+                let tok = self.peek();
+                return Err(format!(
+                    "[Parser Error] Baris {}: Diharapkan 'case' atau 'default' di dalam 'switch'",
+                    tok.line
+                ));
+            };
+
+            let mut body = Vec::new();
+            while !self.check(&TokenKind::Case)
+                && !self.check(&TokenKind::Default)
+                && !self.check(&TokenKind::RBrace)
+                && !self.is_at_end()
+            {
+                body.push(self.parse_statement()?);
+            }
+            cases.push(SwitchCase { patterns, body });
+        }
+
+        self.expect(&TokenKind::RBrace, "Diharapkan '}' penutup 'switch'")?;
+        Ok(Stmt::Switch { subject, cases })
+    }
+
+    fn parse_break_continue(&mut self, is_break: bool) -> Result<Stmt, String> {
+        self.advance(); // lewati 'break' / 'continue'
+        let level = if let TokenKind::IntLit(n) = self.peek().kind {
+            self.advance();
+            if n < 1 {
+                return Err(format!(
+                    "[Parser Error] Baris {}: Level '{}' harus >= 1",
+                    self.previous().line,
+                    if is_break { "break" } else { "continue" }
+                ));
+            }
+            Some(n as u32)
+        } else {
+            None
+        };
+        self.consume_semicolon()?;
+        Ok(if is_break {
+            Stmt::Break(level)
+        } else {
+            Stmt::Continue(level)
+        })
+    }
+
+    fn parse_unset(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'unset'
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'unset'")?;
+        let mut targets = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                targets.push(self.parse_expression()?);
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen 'unset'")?;
+        self.consume_semicolon()?;
+        Ok(Stmt::Unset(targets))
+    }
+
+    fn parse_declare(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'declare'
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'declare'")?;
+        let name = self.expect_identifier("Diharapkan nama directive setelah 'declare'")?;
+        if name != "strict_types" {
+            let tok = self.previous();
+            return Err(format!(
+                "[Parser Error] Baris {}: Directive declare '{}' tidak didukung (hanya strict_types)",
+                tok.line, name
+            ));
+        }
+        self.expect(&TokenKind::Assign, "Diharapkan '=' setelah nama directive")?;
+        let enabled = match self.parse_expression()? {
+            Expr::Literal(Literal::Int(1)) => true,
+            Expr::Literal(Literal::Int(0)) | Expr::Literal(Literal::Bool(false)) => false,
+            Expr::Literal(Literal::Bool(true)) => true,
+            _ => {
+                let tok = self.previous();
+                return Err(format!(
+                    "[Parser Error] Baris {}: strict_types harus 0 atau 1",
+                    tok.line
+                ));
+            }
+        };
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah 'declare'")?;
+        self.consume_semicolon()?;
+        Ok(Stmt::DeclareStrict(enabled))
+    }
+
+    fn parse_const(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'const'
+        let name = self.expect_identifier("Diharapkan nama konstanta setelah 'const'")?;
+        self.expect(&TokenKind::Assign, "Diharapkan '=' setelah nama konstanta")?;
+        let value = self.parse_expression()?;
+        self.consume_semicolon()?;
+        Ok(Stmt::Const { name, value })
+    }
+
+    fn parse_global(&mut self) -> Result<Stmt, String> {
+        self.advance(); // lewati 'global'
+        let mut names = vec![self.expect_variable("Diharapkan variabel setelah 'global'")?];
+        while self.match_kind(&TokenKind::Comma) {
+            names.push(self.expect_variable("Diharapkan variabel setelah ','")?);
+        }
+        self.consume_semicolon()?;
+        Ok(Stmt::Global(names))
+    }
+
     fn parse_foreach(&mut self) -> Result<Stmt, String> {
         self.advance(); // lewati 'foreach'
         self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'foreach'")?;
@@ -134,9 +335,14 @@ impl Parser {
         self.expect(&TokenKind::LParen, "Diharapkan '(' setelah nama fungsi")?;
         let params = self.parse_param_list()?;
         self.expect(&TokenKind::RParen, "Diharapkan ')' setelah parameter fungsi")?;
+        let return_type = if self.match_kind(&TokenKind::Colon) {
+            self.parse_type_hint()?
+        } else {
+            None
+        };
         let body = self.parse_block()?;
 
-        Ok(Stmt::Function { name, params, body })
+        Ok(Stmt::Function { name, params, body, return_type })
     }
 
     fn parse_identifier_list(&mut self) -> Result<Vec<String>, String> {
@@ -149,6 +355,10 @@ impl Parser {
 
     fn parse_class(&mut self) -> Result<Stmt, String> {
         self.advance(); // lewati 'class'
+        self.parse_class_with_modifiers(false, false, false)
+    }
+
+    fn parse_class_with_modifiers(&mut self, is_abstract: bool, is_final: bool, is_readonly: bool) -> Result<Stmt, String> {
         let name = self.expect_identifier("Diharapkan nama class setelah 'class'")?;
 
         let parent = if self.match_kind(&TokenKind::Extends) {
@@ -167,6 +377,7 @@ impl Parser {
 
         let mut traits = Vec::new();
         let mut properties = Vec::new();
+        let mut constants = Vec::new();
         let mut methods = Vec::new();
 
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
@@ -177,18 +388,29 @@ impl Parser {
                 continue;
             }
 
+            if self.match_kind(&TokenKind::Const) {
+                let const_name = self.expect_identifier("Diharapkan nama konstanta class")?;
+                self.expect(&TokenKind::Assign, "Diharapkan '=' setelah nama konstanta")?;
+                let value = self.parse_expression()?;
+                self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah konstanta class")?;
+                constants.push((const_name, value));
+                continue;
+            }
+
+            // Method/property modifiers: visibility, static, abstract, final, readonly
+            let mut visibility = Visibility::Public;
             let mut is_static = false;
+            let mut is_abstract = false;
+            let mut is_final = false;
+            let mut is_readonly = false;
             loop {
-                if self.match_kind(&TokenKind::Public)
-                    || self.match_kind(&TokenKind::Private)
-                    || self.match_kind(&TokenKind::Protected)
-                {
-                    continue;
-                }
-                if self.match_kind(&TokenKind::Static) {
-                    is_static = true;
-                    continue;
-                }
+                if self.match_kind(&TokenKind::Public) { visibility = Visibility::Public; continue; }
+                if self.match_kind(&TokenKind::Private) { visibility = Visibility::Private; continue; }
+                if self.match_kind(&TokenKind::Protected) { visibility = Visibility::Protected; continue; }
+                if self.match_kind(&TokenKind::Static) { is_static = true; continue; }
+                if self.match_kind(&TokenKind::Abstract) { is_abstract = true; continue; }
+                if self.match_kind(&TokenKind::Final) { is_final = true; continue; }
+                if self.match_kind(&TokenKind::Readonly) { is_readonly = true; continue; }
                 break;
             }
 
@@ -198,15 +420,138 @@ impl Parser {
                 self.expect(&TokenKind::LParen, "Diharapkan '(' setelah nama method")?;
                 let params = self.parse_param_list()?;
                 self.expect(&TokenKind::RParen, "Diharapkan ')' setelah parameter method")?;
-                let body = self.parse_block()?;
+                // Return type hint after ':'
+                let return_type = if self.match_kind(&TokenKind::Colon) {
+                    self.parse_type_hint()?
+                } else {
+                    None
+                };
+                let body = if is_abstract && self.match_kind(&TokenKind::Semicolon) {
+                    Vec::new()
+                } else {
+                    self.parse_block()?
+                };
+
+                // Constructor property promotion: `public string $name` → prop + `$this->name = $name`
+                let mut body = body;
+                if method_name == "__construct" {
+                    let mut promoted = Vec::new();
+                    for p in &params {
+                        if let Some(vis) = &p.visibility {
+                            promoted.push(PropertyDecl {
+                                name: p.name.clone(),
+                                visibility: vis.clone(),
+                                is_static: false,
+                                is_readonly: p.is_readonly,
+                                type_hint: p.type_hint.clone(),
+                                default: None,
+                            });
+                            body.insert(0, Stmt::ExprEval(Expr::Assign {
+                                target: Box::new(Expr::MemberAccess {
+                                    object: Box::new(Expr::Variable("this".to_string())),
+                                    member: p.name.clone(),
+                                }),
+                                value: Box::new(Expr::Variable(p.name.clone())),
+                            }));
+                        }
+                    }
+                    properties.extend(promoted);
+                }
 
                 methods.push(MethodDecl {
                     name: method_name,
+                    visibility,
                     is_static,
+                    is_abstract,
+                    is_final,
+                    is_readonly,
+                    type_hint: None,
+                    return_type,
                     params,
                     body,
                 });
-            } else if matches!(self.peek().kind, TokenKind::Variable(_)) {
+            } else if matches!(self.peek().kind, TokenKind::Variable(_))
+                || matches!(
+                    self.peek().kind,
+                    TokenKind::IntType
+                        | TokenKind::FloatType
+                        | TokenKind::StringType
+                        | TokenKind::BoolType
+                        | TokenKind::ArrayType
+                        | TokenKind::ObjectType
+                        | TokenKind::CallableType
+                        | TokenKind::MixedType
+                        | TokenKind::VoidType
+                        | TokenKind::NeverType
+                        | TokenKind::SelfType
+                        | TokenKind::Static
+                )
+            {
+                // Property modifiers: visibility, static, readonly, type hint
+                let mut prop_visibility = Visibility::Public;
+                let mut prop_is_static = false;
+                let mut prop_is_readonly = false;
+                let mut prop_type_hint = None;
+                loop {
+                    if self.match_kind(&TokenKind::Public) { prop_visibility = Visibility::Public; continue; }
+                    if self.match_kind(&TokenKind::Private) { prop_visibility = Visibility::Private; continue; }
+                    if self.match_kind(&TokenKind::Protected) { prop_visibility = Visibility::Protected; continue; }
+                    if self.match_kind(&TokenKind::Static) { prop_is_static = true; continue; }
+                    if self.match_kind(&TokenKind::Readonly) { prop_is_readonly = true; continue; }
+                    if let Some(h) = self.parse_type_hint()? { prop_type_hint = Some(h); continue; }
+                    break;
+                }
+                // If next token is 'function', this is a method (modifiers already consumed)
+                if self.match_kind(&TokenKind::Function) {
+                    let method_name =
+                        self.expect_identifier("Diharapkan nama method setelah 'function'")?;
+                    self.expect(&TokenKind::LParen, "Diharapkan '(' setelah nama method")?;
+                    let params = self.parse_param_list()?;
+                    self.expect(&TokenKind::RParen, "Diharapkan ')' setelah parameter method")?;
+                    let return_type = if self.match_kind(&TokenKind::Colon) {
+                        self.parse_type_hint()?
+                    } else {
+                        None
+                    };
+                    let body = self.parse_block()?;
+                    let mut body = body;
+                    if method_name == "__construct" {
+                        let mut promoted = Vec::new();
+                        for p in &params {
+                            if let Some(vis) = &p.visibility {
+                                promoted.push(PropertyDecl {
+                                    name: p.name.clone(),
+                                    visibility: vis.clone(),
+                                    is_static: false,
+                                    is_readonly: p.is_readonly,
+                                    type_hint: p.type_hint.clone(),
+                                    default: None,
+                                });
+                                body.insert(0, Stmt::ExprEval(Expr::Assign {
+                                    target: Box::new(Expr::MemberAccess {
+                                        object: Box::new(Expr::Variable("this".to_string())),
+                                        member: p.name.clone(),
+                                    }),
+                                    value: Box::new(Expr::Variable(p.name.clone())),
+                                }));
+                            }
+                        }
+                        properties.extend(promoted);
+                    }
+                    methods.push(MethodDecl {
+                        name: method_name,
+                        visibility: prop_visibility,
+                        is_static: prop_is_static,
+                        is_abstract: false,
+                        is_final: false,
+                        is_readonly: prop_is_readonly,
+                        type_hint: None,
+                        return_type,
+                        params,
+                        body,
+                    });
+                    continue;
+                }
                 let prop_name = self.expect_variable("Diharapkan nama properti ($prop)")?;
                 let default = if self.match_kind(&TokenKind::Assign) {
                     Some(self.parse_expression()?)
@@ -217,7 +562,10 @@ impl Parser {
 
                 properties.push(PropertyDecl {
                     name: prop_name,
-                    is_static,
+                    visibility: prop_visibility,
+                    is_static: prop_is_static,
+                    is_readonly: prop_is_readonly,
+                    type_hint: prop_type_hint,
                     default,
                 });
             } else {
@@ -236,7 +584,11 @@ impl Parser {
             parent,
             interfaces,
             traits,
+            is_abstract,
+            is_final,
+            is_readonly,
             properties,
+            constants,
             methods,
         })
     }
@@ -268,7 +620,11 @@ impl Parser {
 
             methods.push(MethodSignature {
                 name: method_name,
+                visibility: Visibility::Public,
                 is_static,
+                is_abstract: true,
+                type_hint: None,
+                return_type: None,
                 params,
             });
         }
@@ -310,22 +666,45 @@ impl Parser {
 
                 methods.push(MethodDecl {
                     name: method_name,
+                    visibility: Visibility::Public,
                     is_static,
+                    is_abstract: false,
+                    is_final: false,
+                    is_readonly: false,
+                    type_hint: None,
+                    return_type: None,
                     params,
                     body,
                 });
             } else if matches!(self.peek().kind, TokenKind::Variable(_)) {
+                // Property modifiers: visibility, static, readonly, type hint
+                let mut prop_visibility = Visibility::Public;
+                let mut prop_is_static = false;
+                let mut prop_is_readonly = false;
+                let mut prop_type_hint = None;
+                loop {
+                    if self.match_kind(&TokenKind::Public) { prop_visibility = Visibility::Public; continue; }
+                    if self.match_kind(&TokenKind::Private) { prop_visibility = Visibility::Private; continue; }
+                    if self.match_kind(&TokenKind::Protected) { prop_visibility = Visibility::Protected; continue; }
+                    if self.match_kind(&TokenKind::Static) { prop_is_static = true; continue; }
+                    if self.match_kind(&TokenKind::Readonly) { prop_is_readonly = true; continue; }
+                    if let Some(h) = self.parse_type_hint()? { prop_type_hint = Some(h); continue; }
+                    break;
+                }
                 let prop_name = self.expect_variable("Diharapkan nama properti ($prop)")?;
                 let default = if self.match_kind(&TokenKind::Assign) {
                     Some(self.parse_expression()?)
                 } else {
                     None
                 };
-                self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah properti")?;
+                self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah deklarasi properti")?;
 
                 properties.push(PropertyDecl {
                     name: prop_name,
-                    is_static,
+                    visibility: prop_visibility,
+                    is_static: prop_is_static,
+                    is_readonly: prop_is_readonly,
+                    type_hint: prop_type_hint,
                     default,
                 });
             } else {
@@ -410,7 +789,13 @@ impl Parser {
 
                 methods.push(MethodDecl {
                     name: method_name,
+                    visibility: Visibility::Public,
                     is_static,
+                    is_abstract: false,
+                    is_final: false,
+                    is_readonly: false,
+                    type_hint: None,
+                    return_type: None,
                     params,
                     body,
                 });
@@ -476,6 +861,44 @@ impl Parser {
         let expr = self.parse_expression()?;
         self.consume_semicolon()?;
         Ok(Stmt::Throw(expr))
+
+    }
+
+    /// Parse type hint: `int`, `string`, `?Type`, `TypeA|TypeB`, `ClassName`, `self`, `static`
+    fn parse_type_hint(&mut self) -> Result<Option<TypeHint>, String> {
+        let nullable = self.match_kind(&TokenKind::Ternary);
+        let tok = self.peek().kind.clone();
+        let hint = match tok {
+            TokenKind::IntType => { self.advance(); TypeHint::Int }
+            TokenKind::FloatType => { self.advance(); TypeHint::Float }
+            TokenKind::StringType => { self.advance(); TypeHint::String }
+            TokenKind::BoolType => { self.advance(); TypeHint::Bool }
+            TokenKind::ArrayType => { self.advance(); TypeHint::Array }
+            TokenKind::ObjectType => { self.advance(); TypeHint::Object }
+            TokenKind::CallableType => { self.advance(); TypeHint::Callable }
+            TokenKind::MixedType => { self.advance(); TypeHint::Mixed }
+            TokenKind::VoidType => { self.advance(); TypeHint::Void }
+            TokenKind::NeverType => { self.advance(); TypeHint::Never }
+            TokenKind::SelfType => { self.advance(); TypeHint::Self_ }
+            TokenKind::Static => { self.advance(); TypeHint::Static }
+            _ => return Ok(None),
+        };
+        let hint = if nullable {
+            TypeHint::Nullable(Box::new(hint))
+        } else {
+            hint
+        };
+        // union `|`
+        if self.match_kind(&TokenKind::Pipe) {
+            let mut parts = vec![hint];
+            while self.match_kind(&TokenKind::Pipe) {
+                // skip extra pipes
+            }
+            let next = self.parse_type_hint()?.unwrap_or(TypeHint::Mixed);
+            parts.push(next);
+            return Ok(Some(TypeHint::Union(parts)));
+        }
+        Ok(Some(hint))
     }
 
     fn parse_return(&mut self) -> Result<Stmt, String> {
@@ -499,11 +922,39 @@ impl Parser {
         Ok(stmts)
     }
 
-    fn parse_param_list(&mut self) -> Result<Vec<String>, String> {
+    fn parse_param_list(&mut self) -> Result<Vec<Param>, String> {
         let mut params = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
-                params.push(self.expect_variable("Diharapkan parameter variabel ($param)")?);
+                let variadic = self.match_kind(&TokenKind::Ellipsis);
+                // Constructor property promotion: `public`/`private`/`protected` [+ `readonly`]
+                let mut promotion_visibility = None;
+                let mut promotion_readonly = false;
+                loop {
+                    if self.match_kind(&TokenKind::Public) { promotion_visibility = Some(Visibility::Public); continue; }
+                    if self.match_kind(&TokenKind::Private) { promotion_visibility = Some(Visibility::Private); continue; }
+                    if self.match_kind(&TokenKind::Protected) { promotion_visibility = Some(Visibility::Protected); continue; }
+                    if self.match_kind(&TokenKind::Readonly) { promotion_readonly = true; continue; }
+                    break;
+                }
+                let type_hint = self.parse_type_hint()?;
+                let name = self.expect_variable("Diharapkan parameter variabel ($param)")?;
+                let default = if variadic {
+                    None
+                } else if self.match_kind(&TokenKind::Assign) {
+                    Some(self.parse_expression()?)
+                } else {
+                    None
+                };
+                params.push(Param {
+                    name,
+                    type_hint,
+                    default,
+                    variadic,
+                    is_by_ref: false,
+                    visibility: promotion_visibility,
+                    is_readonly: promotion_readonly,
+                });
                 if !self.match_kind(&TokenKind::Comma) {
                     break;
                 }
@@ -513,6 +964,187 @@ impl Parser {
     }
 
     // --- Parsing Expressions (Urutan Precedence dari terendah ke tertinggi) ---
+
+    /// Rakit string interpolasi dari token `InterpolatedString` (placeholder
+    /// sederhana dari lexer) menjadi `Expr::InterpolatedString`.
+    fn parse_interpolated_string(&mut self, raw: String) -> Result<Expr, String> {
+        // `raw` berisi string dengan placeholder `$var` dan `${EXPR:...}`.
+        // Parser merakit `InterpolatedString` dari placeholder.
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut i = 0;
+        let mut current_literal = String::new();
+
+        while i < raw.len() {
+            let c = raw.as_bytes()[i] as char;
+            if c == '$' && i + 1 < raw.len() {
+                let next = raw.as_bytes()[i + 1] as char;
+                if crate::lexer::Lexer::is_ident_start(next) {
+                    // Interpolasi: `$var`
+                    if !current_literal.is_empty() {
+                        parts.push(Expr::Literal(Literal::String(current_literal)));
+                        current_literal = String::new();
+                    }
+                    i += 1; // skip `$`
+                    let start = i;
+                    while i < raw.len() && crate::lexer::Lexer::is_ident_continue(raw.as_bytes()[i] as char) {
+                        i += 1;
+                    }
+                    let var_name = raw[start..i].to_string();
+                    if !var_name.is_empty() {
+                        parts.push(Expr::Variable(var_name));
+                    }
+                } else if next == '{' {
+                    // Interpolasi: `${EXPR:...}`
+                    if !current_literal.is_empty() {
+                        parts.push(Expr::Literal(Literal::String(current_literal)));
+                        current_literal = String::new();
+                    }
+                    i += 2; // skip `${`
+                    let start = i;
+                    while i < raw.len() && raw.as_bytes()[i] as char != '}' {
+                        i += 1;
+                    }
+                    let expr_str = raw[start..i].to_string();
+                    if let Some(expr_content) = expr_str.strip_prefix("EXPR:")
+                        && !expr_content.is_empty()
+                    {
+                        // Parse ekspresi interpolasi
+                        let expr = self.parse_expression_from_string(expr_content)?;
+                        parts.push(expr);
+                    }
+                    i += 1; // skip `}`
+                } else {
+                    current_literal.push(c);
+                    i += 1;
+                }
+            } else {
+                current_literal.push(c);
+                i += 1;
+            }
+        }
+
+        if !current_literal.is_empty() {
+            parts.push(Expr::Literal(Literal::String(current_literal)));
+        }
+
+        if parts.len() == 1
+            && let Expr::Literal(Literal::String(s)) = &parts[0]
+        {
+            return Ok(Expr::Literal(Literal::String(s.clone())));
+        }
+
+        Ok(Expr::InterpolatedString(parts))
+    }
+
+    /// Parse ekspresi dari string (untuk interpolasi).
+    /// Preprocess: tambahkan `$` ke identifier bare (bukan keyword).
+    fn parse_expression_from_string(&mut self, s: &str) -> Result<Expr, String> {
+        let processed = Self::preprocess_interpolation_expr(s);
+        let mut lexer = crate::lexer::Lexer::new(&processed);
+        lexer.in_code = true;
+        let tokens = lexer.tokenize()?;
+        let mut parser = crate::parser::Parser::new(tokens);
+        parser.parse_expression()
+    }
+
+    /// Tambahkan `$` ke identifier bare di ekspresi interpolasi.
+    fn preprocess_interpolation_expr(s: &str) -> String {
+        let keywords = [
+            "if", "else", "elseif", "while", "for", "foreach", "do", "switch",
+            "case", "default", "break", "continue", "return", "function", "fn",
+            "class", "interface", "trait", "enum", "extends", "implements",
+            "use", "new", "echo", "isset", "empty", "instanceof", "const",
+            "global", "static", "public", "private", "protected", "abstract",
+            "final", "try", "catch", "finally", "throw", "include", "include_once",
+            "require", "require_once", "die", "exit", "true", "false", "null",
+            "and", "or", "xor", "not", "as", "yield", "from", "clone", "print",
+        ];
+        let mut out = String::with_capacity(s.len() * 2);
+        let mut i = 0;
+        let bytes = s.as_bytes();
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+                if c == '$' {
+                    // Already a variable reference, copy as-is
+                    out.push('$');
+                    i += 1;
+                    // Copy the identifier part
+                    while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        out.push(bytes[i] as char);
+                        i += 1;
+                    }
+                } else if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &s[start..i];
+                    // Peek ahead to see if this is a function call (followed by '(')
+                    let mut j = i;
+                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                        j += 1;
+                    }
+                    let is_func_call = j < bytes.len() && bytes[j] == b'(';
+                    if keywords.contains(&ident) || is_func_call {
+                    out.push_str(ident);
+                } else {
+                    out.push('$');
+                    out.push_str(ident);
+                }
+            } else {
+                out.push(c);
+                i += 1;
+            }
+        }
+        out
+    }
+    /// Dipanggil setelah '(' dikonsumsi; mengembalikan argumen sampai ')'.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                if self.match_kind(&TokenKind::Ellipsis) {
+                    args.push(Expr::Spread(Box::new(self.parse_expression()?)));
+                } else {
+                    args.push(self.parse_expression()?);
+                }
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen")?;
+        Ok(args)
+    }
+
+    /// `function ($x) use ($tax) { ... }` sebagai ekspresi.
+    fn parse_closure(&mut self) -> Result<Expr, String> {
+        self.advance(); // lewati 'function'
+        self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'function'")?;
+        let params = self.parse_param_list()?;
+        self.expect(&TokenKind::RParen, "Diharapkan ')' setelah parameter closure")?;
+
+        let mut uses = Vec::new();
+        if self.match_kind(&TokenKind::Use) {
+            self.expect(&TokenKind::LParen, "Diharapkan '(' setelah 'use'")?;
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    uses.push(self.expect_variable("Diharapkan variabel pada 'use (...)'")?);
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen, "Diharapkan ')' setelah daftar 'use'")?;
+        }
+
+        let body = self.parse_block()?;
+        Ok(Expr::Closure {
+            params,
+            uses,
+            body,
+        })
+    }
 
     fn parse_expression(&mut self) -> Result<Expr, String> {
         self.parse_assignment()
@@ -565,6 +1197,27 @@ impl Parser {
             let line = self.previous().line;
             let value = self.parse_assignment()?;
             match expr {
+                Expr::Array(entries) => {
+                    let mut targets = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        match entry.value {
+                            Expr::Variable(name) => targets.push(ArrayPatternEntry {
+                                key: entry.key,
+                                target: name,
+                            }),
+                            _ => {
+                                return Err(format!(
+                                    "[Parser Error] Baris {}: Target destructuring harus berupa variabel",
+                                    line
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(Expr::ArrayDestructure {
+                        targets,
+                        value: Box::new(value),
+                    });
+                }
                 Expr::Variable(_)
                 | Expr::IndexAccess { .. }
                 | Expr::MemberAccess { .. }
@@ -829,6 +1482,10 @@ impl Parser {
             let right = self.parse_unary()?;
             return Ok(Expr::ErrorSuppress(Box::new(right)));
         }
+        if self.match_kind(&TokenKind::Clone) {
+            let target = self.parse_unary()?;
+            return Ok(Expr::Clone(Box::new(target)));
+        }
         if self.match_kind(&TokenKind::Increment) {
             let target = self.parse_unary()?;
             return Ok(Expr::PreIncrement(Box::new(target)));
@@ -839,30 +1496,35 @@ impl Parser {
         }
         if self.match_kind(&TokenKind::LParen) {
             // Check if this is a cast: (type)expr
-            if let TokenKind::Identifier(ref type_name) = self.peek().kind {
-                let type_name = type_name.clone();
-                if matches!(type_name.as_str(), "int" | "float" | "string" | "bool" | "array" | "object") {
-                    self.advance(); // consume type identifier
-                    self.expect(&TokenKind::RParen, "Diharapkan ')' setelah tipe cast")?;
-                    let expr = self.parse_unary()?;
-                    return Ok(Expr::Cast {
-                        target_type: type_name,
-                        expr: Box::new(expr),
-                    });
-                }
+            let cast_type = match self.peek().kind {
+                TokenKind::IntType => Some("int".to_string()),
+                TokenKind::FloatType => Some("float".to_string()),
+                TokenKind::StringType => Some("string".to_string()),
+                TokenKind::BoolType => Some("bool".to_string()),
+                TokenKind::ArrayType => Some("array".to_string()),
+                TokenKind::ObjectType => Some("object".to_string()),
+                _ => None,
+            };
+            if let Some(type_name) = cast_type {
+                self.advance();
+                self.expect(&TokenKind::RParen, "Diharapkan ')' setelah tipe cast")?;
+                let expr = self.parse_unary()?;
+                return Ok(Expr::Cast {
+                    target_type: type_name,
+                    expr: Box::new(expr),
+                });
             }
             // Not a cast, treat as grouping
             let expr = self.parse_expression()?;
             self.expect(&TokenKind::RParen, "Diharapkan ')' setelah ekspresi")?;
-            Ok(expr)
+            Ok(self.parse_postfix(expr)?)
         } else {
-            self.parse_postfix()
+            let primary = self.parse_primary()?;
+            self.parse_postfix(primary)
         }
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_primary()?;
-
+    fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, String> {
         loop {
             if self.match_kind(&TokenKind::Increment) {
                 expr = Expr::PostIncrement(Box::new(expr));
@@ -883,16 +1545,7 @@ impl Parser {
                 let member =
                     self.expect_identifier("Diharapkan nama properti atau method setelah '->'")?;
                 if self.match_kind(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    if !self.check(&TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_expression()?);
-                            if !self.match_kind(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen method")?;
+                    let args = self.parse_call_args()?;
                     expr = Expr::MethodCall {
                         object: Box::new(expr),
                         method: member,
@@ -927,6 +1580,10 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Literal(Literal::String(v)))
             }
+            TokenKind::InterpolatedString(raw) => {
+                self.advance();
+                self.parse_interpolated_string(raw)
+            }
             TokenKind::True => {
                 self.advance();
                 Ok(Expr::Literal(Literal::Bool(true)))
@@ -941,25 +1598,117 @@ impl Parser {
             }
             TokenKind::Variable(name) => {
                 self.advance();
+                if self.match_kind(&TokenKind::LParen) {
+                    let args = self.parse_call_args()?;
+                    return Ok(Expr::DynamicCall {
+                        callee: Box::new(Expr::Variable(name)),
+                        args,
+                    });
+                }
                 Ok(Expr::Variable(name))
             }
             TokenKind::New => {
                 self.advance();
-                let class_name =
-                    self.expect_identifier("Diharapkan nama class setelah 'new'")?;
-                let mut args = Vec::new();
-                if self.match_kind(&TokenKind::LParen) {
-                    if !self.check(&TokenKind::RParen) {
+                if self.match_kind(&TokenKind::Class) {
+                    // Anonymous class: `new class extends Parent implements I { ... }`
+                    let parent = if self.match_kind(&TokenKind::Extends) {
+                        Some(self.expect_identifier("Diharapkan nama parent class setelah 'extends'")?)
+                    } else {
+                        None
+                    };
+                    let interfaces = if self.match_kind(&TokenKind::Implements) {
+                        self.parse_identifier_list()?
+                    } else {
+                        Vec::new()
+                    };
+                    self.expect(&TokenKind::LBrace, "Diharapkan '{' pembuka body class anonim")?;
+                    let mut properties = Vec::new();
+                    let mut methods = Vec::new();
+                    while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+                        let mut visibility = Visibility::Public;
+                        let mut is_static = false;
+                        let mut is_abstract = false;
+                        let mut is_final = false;
+                        let mut is_readonly = false;
                         loop {
-                            args.push(self.parse_expression()?);
-                            if !self.match_kind(&TokenKind::Comma) {
-                                break;
-                            }
+                            if self.match_kind(&TokenKind::Public) { visibility = Visibility::Public; continue; }
+                            if self.match_kind(&TokenKind::Private) { visibility = Visibility::Private; continue; }
+                            if self.match_kind(&TokenKind::Protected) { visibility = Visibility::Protected; continue; }
+                            if self.match_kind(&TokenKind::Static) { is_static = true; continue; }
+                            if self.match_kind(&TokenKind::Abstract) { is_abstract = true; continue; }
+                            if self.match_kind(&TokenKind::Final) { is_final = true; continue; }
+                            if self.match_kind(&TokenKind::Readonly) { is_readonly = true; continue; }
+                            break;
+                        }
+                        if self.match_kind(&TokenKind::Function) {
+                            let method_name =
+                                self.expect_identifier("Diharapkan nama method setelah 'function'")?;
+                            self.expect(&TokenKind::LParen, "Diharapkan '(' setelah nama method")?;
+                            let params = self.parse_param_list()?;
+                            self.expect(&TokenKind::RParen, "Diharapkan ')' setelah parameter method")?;
+                            let return_type = if self.match_kind(&TokenKind::Colon) {
+                                self.parse_type_hint()?
+                            } else {
+                                None
+                            };
+                            let body = if is_abstract && self.match_kind(&TokenKind::Semicolon) {
+                                Vec::new()
+                            } else {
+                                self.parse_block()?
+                            };
+                            methods.push(MethodDecl {
+                                name: method_name,
+                                visibility,
+                                is_static,
+                                is_abstract,
+                                is_final,
+                                is_readonly,
+                                type_hint: None,
+                                return_type,
+                                params,
+                                body,
+                            });
+                        } else if matches!(self.peek().kind, TokenKind::Variable(_)) {
+                            let prop_name = self.expect_variable("Diharapkan nama properti ($prop)")?;
+                            let default = if self.match_kind(&TokenKind::Assign) {
+                                Some(self.parse_expression()?)
+                            } else {
+                                None
+                            };
+                            self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah deklarasi properti")?;
+                            properties.push(PropertyDecl {
+                                name: prop_name,
+                                visibility,
+                                is_static,
+                                is_readonly,
+                                type_hint: None,
+                                default,
+                            });
+                        } else {
+                            let tok = self.peek();
+                            return Err(format!(
+                                "[Parser Error] Baris {}: Deklarasi tidak valid di dalam class anonim",
+                                tok.line
+                            ));
                         }
                     }
-                    self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen constructor")?;
+                    self.expect(&TokenKind::RBrace, "Diharapkan '}' penutup class anonim")?;
+                    Ok(Expr::AnonymousClass {
+                        parent,
+                        interfaces,
+                        properties,
+                        methods,
+                    })
+                } else {
+                    let class_name =
+                        self.expect_identifier("Diharapkan nama class setelah 'new'")?;
+                    let args = if self.match_kind(&TokenKind::LParen) {
+                        self.parse_call_args()?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(Expr::New { class_name, args })
                 }
-                Ok(Expr::New { class_name, args })
             }
             TokenKind::Identifier(name) => {
                 self.advance();
@@ -975,16 +1724,7 @@ impl Parser {
                         let member_name =
                             self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
                         if self.match_kind(&TokenKind::LParen) {
-                            let mut args = Vec::new();
-                            if !self.check(&TokenKind::RParen) {
-                                loop {
-                                    args.push(self.parse_expression()?);
-                                    if !self.match_kind(&TokenKind::Comma) {
-                                        break;
-                                    }
-                                }
-                            }
-                            self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen method")?;
+                            let args = self.parse_call_args()?;
                             Ok(Expr::StaticCall {
                                 class_name: name,
                                 method: member_name,
@@ -998,24 +1738,44 @@ impl Parser {
                         }
                     }
                 } else if self.match_kind(&TokenKind::LParen) {
-                    let mut args = Vec::new();
-                    if !self.check(&TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_expression()?);
-                            if !self.match_kind(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen fungsi")?;
+                    let args = self.parse_call_args()?;
                     Ok(Expr::Call { callee: name, args })
                 } else {
-                    Err(format!(
-                        "[Parser Error] Baris {}: Konstanta atau identifier tidak dikenal '{}'",
-                        token.line, name
-                    ))
+                    Ok(Expr::ConstantAccess(name))
                 }
             }
+            TokenKind::Static => {
+                self.advance();
+                if self.match_kind(&TokenKind::DoubleColon) {
+                    if matches!(self.peek().kind, TokenKind::Variable(_)) {
+                        let prop_name =
+                            self.expect_variable("Diharapkan nama properti statis setelah '::'")?;
+                        Ok(Expr::StaticAccess {
+                            class_name: "static".to_string(),
+                            member: prop_name,
+                        })
+                    } else {
+                        let member_name =
+                            self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
+                        if self.match_kind(&TokenKind::LParen) {
+                            let args = self.parse_call_args()?;
+                            Ok(Expr::StaticCall {
+                                class_name: "static".to_string(),
+                                method: member_name,
+                                args,
+                            })
+                        } else {
+                            Ok(Expr::StaticAccess {
+                                class_name: "static".to_string(),
+                                member: member_name,
+                            })
+                        }
+                    }
+                } else {
+                    Ok(Expr::ConstantAccess("static".to_string()))
+                }
+            }
+            TokenKind::Function => self.parse_closure(),
             TokenKind::LBracket => self.parse_array_literal(),
             TokenKind::Match => self.parse_match(),
             TokenKind::Fn => self.parse_arrow_fn(),

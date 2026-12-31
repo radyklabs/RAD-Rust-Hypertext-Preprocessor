@@ -1,0 +1,56 @@
+<?rshp
+// Phase 2 batch 1: string replace/clean builtins.
+
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label (got: " . var_export_rshp($got) . " want: " . var_export_rshp($want) . ")\n";
+        $fail = $fail + 1;
+    }
+}
+// local tiny dumper (var_export lands in a later batch)
+function var_export_rshp($v) {
+    if ($v === null) { return "null"; }
+    if ($v === true) { return "true"; }
+    if ($v === false) { return "false"; }
+    if (is_int($v) || is_float($v)) { return (string)$v; }
+    if (is_string($v)) { return '"' . $v . '"'; }
+    return gettype_rshp($v);
+}
+function gettype_rshp($v) {
+    if (is_array($v)) { return "array"; }
+    if (is_object($v)) { return "object"; }
+    return "unknown";
+}
+
+check("str_replace", str_replace("l", "x", "hello"), "hexxo");
+check("str_replace empty needle", str_replace("", "x", "hello"), "hello");
+check("str_ireplace", str_ireplace("HeLLo", "hi", "say hello"), "say hi");
+check("str_ireplace keeps case", str_ireplace("hello", "HI", "Say Hello!"), "Say HI!");
+check("ltrim default", ltrim("  hi  "), "hi  ");
+check("ltrim mask", ltrim("xxhixx", "x"), "hixx");
+check("rtrim default", rtrim("  hi  "), "  hi");
+check("rtrim mask", rtrim("hixx", "x"), "hi");
+check("str_pad right default", str_pad("hi", 5), "hi   ");
+check("str_pad left const", str_pad("hi", 6, "ab", STR_PAD_LEFT), "ababhi");
+check("str_pad both", str_pad("hi", 7, "ab", STR_PAD_BOTH), "abhiaba");
+check("str_pad no-op", str_pad("hello", 3), "hello");
+check("str_repeat", str_repeat("ab", 3), "ababab");
+check("str_repeat zero", str_repeat("ab", 0), "");
+check("nl2br", nl2br("a\nb"), "a<br />\nb");
+check("nl2br crlf", nl2br("a\r\nb"), "a<br />\r\nb");
+check("htmlspecialchars_decode", htmlspecialchars_decode("&lt;b&gt;"), "<b>");
+check("htmlspecialchars_decode single pass", htmlspecialchars_decode("&amp;quot;"), "&quot;");
+check("roundtrip", htmlspecialchars_decode(htmlspecialchars("<a>&\"</a>")), "<a>&\"</a>");
+check("STR_PAD_LEFT const", STR_PAD_LEFT, 0);
+check("STR_PAD_RIGHT const", STR_PAD_RIGHT, 1);
+check("STR_PAD_BOTH const", STR_PAD_BOTH, 2);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

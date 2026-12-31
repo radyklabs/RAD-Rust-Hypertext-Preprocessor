@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     RawHtml(String),
+    DeclareStrict(bool),
     Echo(Vec<Expr>),
     ExprEval(Expr),
     If {
@@ -21,16 +22,43 @@ pub enum Stmt {
     },
     Function {
         name: String,
-        params: Vec<String>,
+        params: Vec<Param>,
+        body: Vec<Stmt>,
+        return_type: Option<TypeHint>,
+    },
+    For {
+        init: Vec<Expr>,
+        condition: Option<Expr>,
+        update: Vec<Expr>,
         body: Vec<Stmt>,
     },
+    DoWhile {
+        body: Vec<Stmt>,
+        condition: Expr,
+    },
+    Switch {
+        subject: Expr,
+        cases: Vec<SwitchCase>,
+    },
+    Break(Option<u32>),
+    Continue(Option<u32>),
+    Unset(Vec<Expr>),
+    Const {
+        name: String,
+        value: Expr,
+    },
+    Global(Vec<String>),
     Return(Option<Expr>),
     ClassDecl {
         name: String,
         parent: Option<String>,
         interfaces: Vec<String>,
+        is_abstract: bool,
+        is_final: bool,
+        is_readonly: bool,
         traits: Vec<String>,
         properties: Vec<PropertyDecl>,
+        constants: Vec<(String, Expr)>,
         methods: Vec<MethodDecl>,
     },
     InterfaceDecl {
@@ -58,26 +86,92 @@ pub enum Stmt {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeHint {
+    Int,
+    Float,
+    String,
+    Bool,
+    Array,
+    Object,
+    Callable,
+    Mixed,
+    Void,
+    Never,
+    Self_,
+    Static,
+    #[allow(dead_code)]
+    Class(String),
+    Nullable(Box<TypeHint>),
+    Union(Vec<TypeHint>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct PropertyDecl {
     pub name: String,
+    pub visibility: Visibility,
     pub is_static: bool,
+    pub is_readonly: bool,
+    pub type_hint: Option<TypeHint>,
     pub default: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDecl {
     pub name: String,
+    pub visibility: Visibility,
     pub is_static: bool,
-    pub params: Vec<String>,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub is_readonly: bool,
+    pub type_hint: Option<TypeHint>,
+    pub return_type: Option<TypeHint>,
+    pub params: Vec<Param>,
     pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodSignature {
     pub name: String,
+    pub visibility: Visibility,
     pub is_static: bool,
-    pub params: Vec<String>,
+    pub is_abstract: bool,
+    pub type_hint: Option<TypeHint>,
+    pub return_type: Option<TypeHint>,
+    pub params: Vec<Param>,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: String,
+    pub type_hint: Option<TypeHint>,
+    pub default: Option<Expr>,
+    pub variadic: bool,
+    pub is_by_ref: bool,
+    pub visibility: Option<Visibility>,
+    pub is_readonly: bool,
+}
+
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayPatternEntry {
+    pub key: Option<Expr>,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    /// `None` untuk `default:`
+    pub patterns: Option<Vec<Expr>>,
+    pub body: Vec<Stmt>,
+}
+
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumCaseDecl {
@@ -181,6 +275,15 @@ pub enum Expr {
         callee: String,
         args: Vec<Expr>,
     },
+    /// `"..."` dengan interpolasi: `"Halo $name"` → `[Lit("Halo "), Variable("name")]`.
+    InterpolatedString(Vec<Expr>),
+    /// `$fn(...)` atau `$obj->prop(...)`
+    DynamicCall {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Spread(Box<Expr>),
+    ConstantAccess(String),
     Array(Vec<ArrayEntry>),
     IndexAccess {
         target: Box<Expr>,
@@ -191,17 +294,33 @@ pub enum Expr {
         arms: Vec<MatchArm>,
     },
     ArrowFn {
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Box<Expr>,
+    },
+    Closure {
+        params: Vec<Param>,
+        uses: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    ArrayDestructure {
+        targets: Vec<ArrayPatternEntry>,
+        value: Box<Expr>,
     },
     Include {
         kind: IncludeKind,
         path: Box<Expr>,
     },
     Die(Option<Box<Expr>>),
+    Clone(Box<Expr>),
     New {
         class_name: String,
         args: Vec<Expr>,
+    },
+    AnonymousClass {
+        parent: Option<String>,
+        interfaces: Vec<String>,
+        properties: Vec<PropertyDecl>,
+        methods: Vec<MethodDecl>,
     },
     MemberAccess {
         object: Box<Expr>,
