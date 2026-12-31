@@ -72,6 +72,29 @@ namespace {
     check("spl_autoload_register returns true", $ok, true);
 }
 
+// --- use function/const + __FUNCTION__/__METHOD__ ---
+namespace N2 {
+    function add($a, $b) { return $a + $b; }
+    const K = 7;
+    class C {
+        public function who() { return __METHOD__; }
+        public static function fnn() { return __FUNCTION__; }
+    }
+}
+namespace N2 {
+    check("ns unqualified fn", add(1, 2), 3);
+    check("ns unqualified const", K, 7);
+}
+namespace {
+    use function N2\add as plus;
+    use const N2\K as KK;
+    use N2\C;
+    check("use function alias", plus(2, 3), 5);
+    check("use const alias", KK, 7);
+    check("__METHOD__", (new C())->who(), "N2\\C::who");
+    check("__FUNCTION__", C::fnn(), "fnn");
+}
+
 if ($fail === 0) {
     echo "ALL PASS\n";
 } else {

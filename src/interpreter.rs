@@ -90,6 +90,7 @@ pub struct Interpreter {
     use_function_aliases: HashMap<String, String>,
     use_const_aliases: HashMap<String, String>,
     autoloaders: Vec<Value>,
+    function_stack: Vec<String>,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -464,6 +465,7 @@ impl Interpreter {
             use_function_aliases: HashMap::new(),
             use_const_aliases: HashMap::new(),
             autoloaders: Vec::new(),
+            function_stack: Vec::new(),
         };
         // Predefined constants (values from php-src)
         interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
@@ -900,7 +902,8 @@ impl Interpreter {
             }
             Stmt::Const { name, value } => {
                 let val = self.eval_expr(value)?;
-                self.global_constants.insert(name.clone(), val);
+                let name = self.qualify_decl_name(name);
+                self.global_constants.insert(name, val);
                 Ok(ControlFlow::None)
             }
             Stmt::Global(names) => {
@@ -1351,8 +1354,12 @@ impl Interpreter {
                     "__FILE__" => Some(Value::String(self.current_file.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
                     "__DIR__" => Some(Value::String(self.current_file.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())),
                     "__LINE__" => Some(Value::Int(0)), // ponytail: line not tracked in AST; upgrade to carry spans
-                    "__FUNCTION__" => Some(Value::String(String::new())),
-                    "__METHOD__" => Some(Value::String(String::new())),
+                    "__FUNCTION__" => Some(Value::String(self.function_stack.last().cloned().unwrap_or_default())),
+                    "__METHOD__" => Some(Value::String({
+                        let f = self.function_stack.last().cloned().unwrap_or_default();
+                        let c = self.class_stack.last().cloned().unwrap_or_default();
+                        if !c.is_empty() && !f.is_empty() { format!("{}::{}", c, f) } else { f }
+                    })),
                     "__CLASS__" => Some(Value::String(self.class_stack.last().cloned().unwrap_or_default())),
                     _ => None,
                 };
@@ -2001,12 +2008,12 @@ impl Interpreter {
         }
 
         let resolved = self.resolve_function_name(callee);
-        let func_val = if let Some(f) = self.functions.get(&resolved).cloned() {
-            f
+        let (func_val, fname) = if let Some(f) = self.functions.get(&resolved).cloned() {
+            (f, resolved.clone())
         } else if let Some(f) = self.functions.get(callee).cloned() {
-            f
+            (f, callee.to_string())
         } else if let Ok(v) = self.get_var(callee) {
-            v
+            (v, callee.to_string())
         } else {
             return Err(format!(
                 "[Runtime Error] Fungsi '{}' tidak ditemukan",
@@ -2014,7 +2021,10 @@ impl Interpreter {
             ));
         };
 
-        self.invoke_callable(func_val, args)
+        self.function_stack.push(fname);
+        let r = self.invoke_callable(func_val, args);
+        self.function_stack.pop();
+        r
     }
 
     fn resolve_relative_path(&self, raw_path: &str) -> PathBuf {
@@ -4061,8 +4071,6 @@ impl Interpreter {
     }
 
     fn resolve_function_name(&self, name: &str) -> String {
-        // unqualified function: try current ns then global — simplified: use global if unqualified
-        // but honour explicit alias / qualified
         if name.starts_with('\\') {
             return name.trim_start_matches('\\').to_string();
         }
@@ -4070,7 +4078,6 @@ impl Interpreter {
             if let Some(mapped) = self.use_function_aliases.get(first) {
                 return format!("{}\\{}", mapped.trim_start_matches('\\'), rest);
             }
-            // qualified function resolves relative to current namespace
             return match &self.current_namespace {
                 Some(ns) if !ns.is_empty() => format!("{}\\{}", ns, name),
                 _ => name.to_string(),
@@ -4079,7 +4086,15 @@ impl Interpreter {
         if let Some(mapped) = self.use_function_aliases.get(name) {
             return mapped.trim_start_matches('\\').to_string();
         }
-        // unqualified function: PHP falls back to global; we keep as-is
+        // Unqualified: prefer current-ns function, else global name.
+        if let Some(ns) = &self.current_namespace
+            && !ns.is_empty()
+        {
+            let fq = format!("{}\\{}", ns, name);
+            if self.functions.contains_key(&fq) {
+                return fq;
+            }
+        }
         name.to_string()
     }
 
@@ -4098,6 +4113,15 @@ impl Interpreter {
         }
         if let Some(mapped) = self.use_const_aliases.get(name) {
             return mapped.trim_start_matches('\\').to_string();
+        }
+        // Unqualified: prefer current-ns constant, else global name.
+        if let Some(ns) = &self.current_namespace
+            && !ns.is_empty()
+        {
+            let fq = format!("{}\\{}", ns, name);
+            if self.global_constants.contains_key(&fq) {
+                return fq;
+            }
         }
         name.to_string()
     }
@@ -4288,7 +4312,9 @@ impl Interpreter {
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
         self.called_class_stack.push(class_name.clone());
+        self.function_stack.push(method.name.clone());
         let exec_res = self.execute_block(&method.body);
+        self.function_stack.pop();
         self.called_class_stack.pop();
         self.class_stack.pop();
         self.scopes.pop();
@@ -4361,7 +4387,9 @@ impl Interpreter {
         self.scopes.push(local_scope);
         self.class_stack.push(owner_class);
         self.called_class_stack.push(class_name.to_string());
+        self.function_stack.push(method.name.clone());
         let exec_res = self.execute_block(&method.body);
+        self.function_stack.pop();
         self.called_class_stack.pop();
         self.class_stack.pop();
         self.scopes.pop();
