@@ -2167,6 +2167,8 @@ impl Interpreter {
                 let is_valid = serde_json::from_str::<serde_json::Value>(&raw).is_ok();
                 Ok(Some(Value::Bool(is_valid)))
             }
+            "json_last_error" => Ok(Some(Value::Int(0))),
+            "json_last_error_msg" => Ok(Some(Value::String("No error".to_string()))),
 
             // --- Array & PHP 8.1 - 8.5 Helpers ---
             "count" => {
@@ -2253,6 +2255,26 @@ impl Interpreter {
                     })),
                     _ => Err("[Runtime Error] array_key_last() hanya menerima array".to_string()),
                 }
+            }
+            "array_walk" => {
+                if args.len() < 2 { return Err("[Runtime Error] array_walk() butuh 2 argumen ($array, $callback)".to_string()); }
+                let arr = match &args[0] { Value::Array(a)=>a.clone(), _=>return Err("[Runtime Error] Argumen ke-1 array_walk() harus array".to_string()) };
+                let cb = args[1].clone();
+                for (_, v) in arr.entries {
+                    self.invoke_callable(cb.clone(), vec![v])?;
+                }
+                Ok(Some(Value::Bool(true)))
+            }
+            "array_replace" => {
+                if args.is_empty() { return Err("[Runtime Error] array_replace() butuh minimal 1 argumen".to_string()); }
+                let mut base = match &args[0] { Value::Array(a)=>a.clone(), _=>return Err("[Runtime Error] Argumen ke-1 array_replace() harus array".to_string()) };
+                for arg in args.iter().skip(1) {
+                    match arg {
+                        Value::Array(a) => { for (k,v) in &a.entries { base.set(k.clone(), v.clone()); } }
+                        _ => return Err("[Runtime Error] array_replace() argumen harus array".to_string()),
+                    }
+                }
+                Ok(Some(Value::Array(base)))
             }
             "range" => {
                 if args.len() < 2 { return Err("[Runtime Error] range() butuh 2 argumen ($start, $end)".to_string()); }
@@ -2442,6 +2464,83 @@ impl Interpreter {
                     out.push(Value::String(chunk.iter().collect()));
                 }
                 Ok(Some(Value::Array(out)))
+            }
+            "str_shuffle" => {
+                let s = args.first().ok_or("[Runtime Error] str_shuffle() butuh 1 argumen")?.to_radr_string();
+                let mut chars: Vec<char> = s.chars().collect();
+                // Fisher-Yates with simple LCG seeded from time
+                let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+                let mut i = chars.len();
+                while i > 1 {
+                    i -= 1;
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let j = ((seed >> 33) as usize) % (i + 1);
+                    chars.swap(i, j);
+                }
+                Ok(Some(Value::String(chars.into_iter().collect())))
+            }
+            "chunk_split" => {
+                let s = args.first().ok_or("[Runtime Error] chunk_split() butuh 1 argumen")?.to_radr_string();
+                let len = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i as usize), _=>None }).unwrap_or(76).max(1);
+                let end = args.get(2).map(|v| v.to_radr_string()).unwrap_or_else(|| "\r\n".to_string());
+                let chars: Vec<char> = s.chars().collect();
+                let mut out = String::new();
+                for (i, c) in chars.iter().enumerate() {
+                    out.push(*c);
+                    if (i + 1) % len == 0 { out.push_str(&end); }
+                }
+                if chars.is_empty() || !chars.len().is_multiple_of(len) { out.push_str(&end); }
+                Ok(Some(Value::String(out)))
+            }
+            "wordwrap" => {
+                let s = args.first().ok_or("[Runtime Error] wordwrap() butuh 1 argumen")?.to_radr_string();
+                let width = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i as usize), _=>None }).unwrap_or(75).max(1);
+                let brk = args.get(2).map(|v| v.to_radr_string()).unwrap_or_else(|| "\n".to_string());
+                let cut = args.get(3).map(|v| v.is_truthy()).unwrap_or(false);
+                let mut out = String::new();
+                let mut line_len = 0usize;
+                for word in s.split(' ') {
+                    let wlen = word.chars().count();
+                    if line_len == 0 {
+                        if cut && wlen > width {
+                            let chars: Vec<char> = word.chars().collect();
+                            let mut i = 0;
+                            while i < chars.len() {
+                                let end = (i + width).min(chars.len());
+                                out.extend(&chars[i..end]);
+                                i = end;
+                                if i < chars.len() { out.push_str(&brk); }
+                            }
+                            line_len = wlen % width;
+                            if line_len == 0 && wlen > 0 { line_len = width; }
+                        } else {
+                            out.push_str(word);
+                            line_len = wlen;
+                        }
+                    } else if line_len + 1 + wlen > width {
+                        out.push_str(&brk);
+                        if cut && wlen > width {
+                            let chars: Vec<char> = word.chars().collect();
+                            let mut i = 0;
+                            while i < chars.len() {
+                                let end = (i + width).min(chars.len());
+                                out.extend(&chars[i..end]);
+                                i = end;
+                                if i < chars.len() { out.push_str(&brk); }
+                            }
+                            line_len = wlen % width;
+                            if line_len == 0 && wlen > 0 { line_len = width; }
+                        } else {
+                            out.push_str(word);
+                            line_len = wlen;
+                        }
+                    } else {
+                        out.push(' ');
+                        out.push_str(word);
+                        line_len += 1 + wlen;
+                    }
+                }
+                Ok(Some(Value::String(out)))
             }
             "trim" => {
                 let val = args.first().ok_or("[Runtime Error] trim() butuh 1 argumen")?;
@@ -3519,6 +3618,19 @@ impl Interpreter {
                 for part in re.split(&subject) { out.push(Value::String(part.to_string())); }
                 Ok(Some(Value::Array(out)))
             }
+            "preg_quote" => {
+                let s = args.first().ok_or("[Runtime Error] preg_quote() butuh 1 argumen")?.to_radr_string();
+                let delim = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let mut out = String::with_capacity(s.len());
+                for c in s.chars() {
+                    if matches!(c, '.'|'\\'|'+'|'*'|'?'|'['|'^'|']'|'$'|'('|')'|'{'|'}'|'='|'!'|'<'|'>'|'|'|':'|'-'|'#') || (!delim.is_empty() && delim.starts_with(c)) {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "preg_last_error" => Ok(Some(Value::Int(0))),
 
             // --- Phase 2: Filesystem/Path/IO ---
             "file_get_contents" => {
@@ -3641,6 +3753,33 @@ impl Interpreter {
                     return Ok(Some(out.entries.iter().find(|(k,_)| matches!(k, ArrayKey::Str(s) if s==key)).map(|(_,v)| v.clone()).unwrap_or(Value::Null)));
                 }
                 Ok(Some(Value::Array(out)))
+            }
+            "parse_ini_string" => {
+                let ini = args.first().ok_or("[Runtime Error] parse_ini_string() butuh 1 argumen")?.to_radr_string();
+                let mut arr = RadrArray::new();
+                let mut section: Option<String> = None;
+                for line in ini.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with(';') || line.starts_with('#') { continue; }
+                    if line.starts_with('[') && line.ends_with(']') {
+                        section = Some(line[1..line.len()-1].to_string());
+                        arr.set(ArrayKey::Str(section.clone().unwrap()), Value::Array(RadrArray::new()));
+                        continue;
+                    }
+                    if let Some((k,v)) = line.split_once('=') {
+                        let key = k.trim().to_string();
+                        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                        let value = if val == "true" { Value::Bool(true) } else if val == "false" { Value::Bool(false) } else if let Ok(i)=val.parse::<i64>() { Value::Int(i) } else { Value::String(val) };
+                        if let Some(sec) = &section {
+                            if let Some((_, Value::Array(sec_arr))) = arr.entries.iter_mut().find(|(kk,_)| matches!(kk, ArrayKey::Str(s) if s==sec)) {
+                                sec_arr.set(ArrayKey::Str(key), value);
+                            }
+                        } else {
+                            arr.set(ArrayKey::Str(key), value);
+                        }
+                    }
+                }
+                Ok(Some(Value::Array(arr)))
             }
             "getenv" => {
                 let name = args.first().map(|v| v.to_radr_string());

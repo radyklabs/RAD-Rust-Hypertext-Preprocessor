@@ -19,8 +19,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 #### Standard library (Phase 5B, in progress)
 - Scalar conversion/introspection: `intval()`, `floatval()`/`doubleval()`, `strval()`, `boolval()`, `gettype()`.
-- String: `ucfirst()`, `lcfirst()`, `ucwords()`, `strrev()`, `str_split()`.
-- Array: `array_key_first()`, `array_key_last()`, `range()`.
+- String: `ucfirst()`, `lcfirst()`, `ucwords()`, `strrev()`, `str_split()`, `str_shuffle()`, `chunk_split()`, `wordwrap()`.
+- Array: `array_key_first()`, `array_key_last()`, `range()`, `array_walk()`, `array_replace()`.
+- Regex: `preg_quote()`, `preg_last_error()`.
+- JSON: `json_last_error()`, `json_last_error_msg()`.
+- Misc: `parse_ini_string()`.
 
 ### Fixed
 - Throw inside user-defined functions now propagates as catchable exception (`__RADR_THROW__`) instead of being stringified as uncaught.
