@@ -1,4 +1,15 @@
 <?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
 class ProdukController {
     public function detail($kategori, $id) {
         return [
@@ -18,14 +29,35 @@ if (empty($action)) {
     $action = "detail";
 }
 
-if (class_exists($controllerName)) {
-    $ctrl = new ProdukController();
-    if (method_exists($ctrl, $action)) {
-        $hasil = call_user_func_array([$ctrl, $action], ["kopi", 42]);
-        echo json_encode([
-            "is_obj" => is_object($ctrl),
-            "isset_get" => isset($_GET["action"]),
-            "response" => $hasil
-        ]);
-    }
+check("default action when GET empty", $action, "detail");
+check("class_exists", class_exists($controllerName), true);
+
+$ctrl = new ProdukController();
+check("is_object", is_object($ctrl), true);
+check("isset GET action", isset($_GET["action"]), false);
+
+if (method_exists($ctrl, $action)) {
+    $hasil = call_user_func_array([$ctrl, $action], ["kopi", 42]);
+    check("method_exists", method_exists($ctrl, $action), true);
+    check("dispatch status", $hasil["status"], "ok");
+    check("dispatch kategori", $hasil["kategori"], "kopi");
+    check("dispatch id", $hasil["id"], 42);
+
+    $json = json_encode([
+        "is_obj" => is_object($ctrl),
+        "isset_get" => isset($_GET["action"]),
+        "response" => $hasil
+    ]);
+    check("json_encode is string", is_string($json), true);
+    check("json has status", str_contains($json, '"status":"ok"'), true);
+    check("json has kategori", str_contains($json, '"kategori":"kopi"'), true);
+    check("json has is_obj", str_contains($json, '"is_obj":true'), true);
+} else {
+    check("method_exists", false, true);
+}
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
 }

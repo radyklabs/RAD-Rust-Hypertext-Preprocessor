@@ -1,43 +1,43 @@
 <?rshp
-$name = "World";
-$version = "1.0";
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
 
-echo "=== String Interpolation ===<br/>";
-echo "Hello, $name! Version: $version<br/>";
-echo "Math: ${10 + 5} = " . (10 + 5) . "<br/>";
-echo "Complex: ${strtoupper($name)} = " . strtoupper($name) . "<br/>";
+// Case conversion
+check("strtoupper", strtoupper("Hello World"), "HELLO WORLD");
+check("strtolower", strtolower("Hello World"), "hello world");
+check("strtoupper keeps already-upper", strtoupper("ABC"), "ABC");
 
-echo "<br/>=== String Functions ===<br/>";
+// Trimming
+check("trim", trim("  padded  "), "padded");
+check("trim no-op", trim("plain"), "plain");
 
-$haystack = "Hello World";
-$needle = "World";
-$pos = strpos($haystack, $needle);
-echo "strpos('$haystack', '$needle') = $pos<br/>";
+// Split / join
+$parts = explode(",", "a,b,c");
+check("explode count", count($parts), 3);
+check("explode first", $parts[0], "a");
+check("explode last", $parts[2], "c");
+check("explode single", count(explode(",", "only")), 1);
+check("implode", implode("-", ["a", "b", "c"]), "a-b-c");
+check("implode empty glue", implode("", ["x", "y"]), "xy");
 
-$pos = strrpos("hello world", "o");
-echo "strrpos('hello world', 'o') = $pos<br/>";
+// Formatting
+check("sprintf zero-pad", sprintf("%05d", 42), "00042");
+check("sprintf strings", sprintf("%s-%s", "x", "y"), "x-y");
+check("sprintf literal percent", sprintf("100%%"), "100%");
+check("number_format 2dp", number_format(1234.5678, 2), "1,234.57");
+check("number_format default", number_format(1234.5678), "1,235");
+check("number_format custom seps", number_format(1234.5678, 0, ".", ","), "1,235");
 
-$pos = stripos("Hello WORLD", "world");
-echo "stripos('Hello WORLD', 'world') = $pos<br/>";
-
-echo "substr('Hello World', 6) = " . substr($haystack, 6) . "<br/>";
-echo "substr('Hello World', 0, 5) = " . substr($haystack, 0, 5) . "<br/>";
-echo "substr('Hello World', -5) = " . substr($haystack, -5) . "<br/>";
-
-echo "str_contains('$haystack', 'World') = " . (str_contains($haystack, "World") ? "true" : "false") . "<br/>";
-echo "str_contains('$haystack', 'xyz') = " . (str_contains($haystack, "xyz") ? "true" : "false") . "<br/>";
-
-echo "str_starts_with('$haystack', 'Hello') = " . (str_starts_with($haystack, "Hello") ? "true" : "false") . "<br/>";
-echo "str_starts_with('$haystack', 'World') = " . (str_starts_with($haystack, "World") ? "true" : "false") . "<br/>";
-
-echo "str_ends_with('$haystack', 'World') = " . (str_ends_with($haystack, "World") ? "true" : "false") . "<br/>";
-echo "str_ends_with('$haystack', 'Hello') = " . (str_ends_with($haystack, "Hello") ? "true" : "false") . "<br/>";
-
-$html = "<b>Hello & World</b>";
-echo "htmlspecialchars('$html') = " . htmlspecialchars($html) . "<br/>";
-
-$html = "<b>Bold</b> and <i>italic</i>";
-echo "strip_tags('$html') = " . strip_tags($html) . "<br/>";
-echo "strip_tags('$html', '&lt;b>') = " . strip_tags($html, "<b>") . "<br/>";
-
-echo "<br/>=== All tests completed ===<br/>";
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

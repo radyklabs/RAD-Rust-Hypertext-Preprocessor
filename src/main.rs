@@ -16,6 +16,13 @@ use std::fs;
 use std::process;
 use value::{RadrArray, Value};
 
+/// Versi binary — satu sumber kebenaran dari `Cargo.toml`.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn print_version() {
+    println!("rshp {}", VERSION);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let cfg = RadrConfig::load_from_exe_dir();
@@ -157,6 +164,7 @@ fn main() {
             }
         }
         "--help" | "-h" => print_usage(),
+        "--version" | "-V" => print_version(),
         file_path if file_path.ends_with(".rshp") => {
             run_file(file_path);
         }
@@ -213,12 +221,14 @@ fn run_file(path: &str) {
 }
 
 fn print_usage() {
-    println!("RAD Rust Hypertext Preprocessor (rshp) v0.1.0 — EXPERIMENTAL");
+    println!("RAD Rust Hypertext Preprocessor (rshp) v{} — EXPERIMENTAL", VERSION);
     println!("Penggunaan:");
     println!("  rshp run <file.rshp>                     Jalankan file .rshp di terminal");
     println!("  rshp <file.rshp>                         Jalan pintas menjalankan file .rshp");
     println!("  rshp serve [folder] [--port 8080]        Jalankan built-in HTTP server");
     println!("  rshp desktop [file.rshp] [opsi...]       Buka file .rshp sebagai Desktop GUI");
+    println!("  rshp --help, -h                          Tampilkan bantuan ini");
+    println!("  rshp --version, -V                       Tampilkan versi");
     println!("\nOpsi Desktop (bisa juga diatur via settings.json):");
     println!("  --title, -t <teks>     Judul jendela aplikasi");
     println!("  --width, -w <angka>    Lebar jendela (default: 1024)");

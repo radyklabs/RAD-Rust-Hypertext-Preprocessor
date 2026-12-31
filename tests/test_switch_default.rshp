@@ -1,4 +1,15 @@
 <?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
 // default di tengah: hanya jalan bila tidak ada case yang cocok
 $out = "";
 
@@ -13,7 +24,7 @@ switch (1) {
         $out .= "one";
         break;
 }
-echo "A: $out\n"; // "one" (default di posisi kedua TIDAK dieksekusi)
+check("A: default in middle skipped on match", $out, "one");
 
 // tidak ada yang cocok -> default
 $out = "";
@@ -28,7 +39,7 @@ switch (9) {
         $out .= "two";
         break;
 }
-echo "B: $out\n"; // "D"
+check("B: default runs when no case matches", $out, "D");
 
 // fallthrough dari case yang cocok
 $out = "";
@@ -39,7 +50,7 @@ switch (1) {
         $out .= "-two";
         break;
 }
-echo "C: $out\n"; // "one-two"
+check("C: fallthrough", $out, "one-two");
 
 // default di akhir, tanpa match
 $out = "";
@@ -50,4 +61,22 @@ switch (7) {
     default:
         $out .= "D";
 }
-echo "D: $out\n"; // "D"
+check("D: trailing default on no match", $out, "D");
+
+// default posisi bebas tapi ada match -> tidak jalan
+$out = "";
+switch ("x") {
+    default:
+        $out .= "D";
+        break;
+    case "x":
+        $out .= "ex";
+        break;
+}
+check("E: default before matching case skipped", $out, "ex");
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

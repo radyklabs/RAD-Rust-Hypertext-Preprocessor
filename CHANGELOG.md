@@ -40,14 +40,24 @@ Scope is frozen pending an explicit release command; nothing here has been promo
 - Integrated blocking HTTP server (`rshp serve`) with static assets, routing, superglobals, and persistent sessions.
 - Desktop mode via `tao` + `wry` with background HTTP server and JS IPC.
 - CLI modes: `cli`, `serve`, `desktop`, configured by `settings.json` and CLI flags.
+- `rshp --version` / `-V` flag; the version string is single-sourced from `Cargo.toml`.
 - Language mode and file association for `*.rshp`.
 
+#### Continuous integration
+- GitHub Actions workflow (`.github/workflows/ci.yml`) on push and pull request to `main`/`dev`:
+  - `cargo clippy --all-targets -- -D warnings` and the `tests/*.rshp` suite across `ubuntu-latest`, `windows-latest`, `macos-latest`.
+  - `cargo build --release` plus a smoke test on all three platforms; binaries uploaded as artifacts when a `v*` tag is pushed.
+
 ### Fixed
+- Property access on objects produced by the `(object)` cast: `stdClass` is not a registered class, so reading or writing `$obj->prop` on a cast array failed with `Class 'stdClass' tidak ditemukan`. Class declarations are now only consulted for visibility/`readonly` rules; an object that exists can always have its own stored properties read and written.
 - Cast parsing no longer treats an arbitrary identifier as a cast type, so `(fn(...))` grouping parses correctly.
 - Postfix operators apply after grouped expressions: `(expr)->method()`.
 - Indexed assignment into object properties (`$obj->arr[$k] = $v`).
 - Lexer open-tag detection for files with leading comments.
 - `switch` `default` semantics: runs only when no `case` matches, position-independent.
+
+### Testing
+- Every file in `tests/*.rshp` now carries assertions: 19 of 19 print `ALL PASS`. The 12 legacy echo-based scripts were converted to the `check($label, $got, $want)` harness (one was a byte-identical duplicate of another and was rewritten to cover untested string functions); their stale expected-value comments were corrected against verified runtime behaviour.
 
 ### Documentation
 - All docs aligned with the codebase: README index and phase status, ROADMAP restructured (Phases 1–3 complete, Phase 4 next), SUPPORTED_FEATURES deduplicated and complete, INSTRUCTIONS corrected against the real `ControlFlow`, `TypeHint`, and type-validation behaviour.
@@ -56,4 +66,5 @@ Scope is frozen pending an explicit release command; nothing here has been promo
 - `readonly` properties with a `null` default: first write is allowed (per-object initialized-bitmap not implemented).
 - No numeric-string coercion in either typing mode; coercive mode only widens `int` to `float`.
 - `__toString` is honoured by `echo`, `.`, and `(string)` but not by `sprintf`/`printf`.
+- `strip_tags($s, "<b>")` drops the matching closing tag: PHP yields `<b>Bold</b> and italic`, rshp yields `<b>Bold and italic`. Asserted as current behaviour in `tests/test_interpolation.rshp`.
 - Phase 4 (namespaces, `use` imports, autoloading) is not implemented.
