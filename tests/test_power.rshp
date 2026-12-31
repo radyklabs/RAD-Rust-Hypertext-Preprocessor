@@ -1,4 +1,21 @@
 <?rshp
-echo "5**3 = " . (5 ** 3) . "\n"; // 125
-echo "2**0 = " . (2 ** 0) . "\n"; // 1
-echo "10**2 = " . (10 ** 2) . "\n"; // 100
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
+check("5**3", 5 ** 3, 125);
+check("2**0", 2 ** 0, 1);
+check("10**2", 10 ** 2, 100);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

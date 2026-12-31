@@ -1,49 +1,66 @@
 <?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
 // Compound assign
 $a = 10;
-$a += 5; echo "+= : $a\n"; // 15
-$a -= 3; echo "-= : $a\n"; // 12
-$a *= 2; echo "*= : $a\n"; // 24
-$a /= 4; echo "/= : $a\n"; // 6
-$a %= 4; echo "%= : $a\n"; // 2
-$a .= "x"; echo ".= : $a\n"; // "6x"
+$a += 5; check("+=", $a, 15);
+$a -= 3; check("-=", $a, 12);
+$a *= 2; check("*=", $a, 24);
+$a /= 4; check("/=", $a, 6);
+$a %= 4; check("%=", $a, 2);
+$a .= "x"; check(".=", $a, "2x");
 
 // Null coalesce assign
 $b = null;
 $b ??= "default";
-echo "??= null: $b\n"; // "default"
+check("??= on null", $b, "default");
 
 $c = "existing";
 $c ??= "default";
-echo "??= existing: $c\n"; // "existing"
+check("??= keeps existing", $c, "existing");
 
 // Power
-echo "2**3: " . (2**3) . "\n"; // 8
-echo "5**2: " . (5**2) . "\n"; // 25
+check("2**3", 2 ** 3, 8);
+check("5**2", 5 ** 2, 25);
 
 // Spaceship
-echo "1 <=> 2: " . (1 <=> 2) . "\n"; // -1
-echo "2 <=> 2: " . (2 <=> 2) . "\n"; // 0
-echo "3 <=> 2: " . (3 <=> 2) . "\n"; // 1
+check("1 <=> 2", 1 <=> 2, -1);
+check("2 <=> 2", 2 <=> 2, 0);
+check("3 <=> 2", 3 <=> 2, 1);
 
 // Instanceof
 class Base {}
 class Derived extends Base {}
 $obj = new Derived();
-echo "instanceof Base: " . ($obj instanceof Base ? "true" : "false") . "\n";
-echo "instanceof Derived: " . ($obj instanceof Derived ? "true" : "false") . "\n";
+check("instanceof Base", $obj instanceof Base, true);
+check("instanceof Derived", $obj instanceof Derived, true);
 
 // Error suppress
-$err = @(1/0);
-echo "Error suppress: " . ($err === null ? "null" : "not null") . "\n";
+$err = @(1 / 0);
+check("error suppress yields null", $err === null, true);
 
 // Pre/post inc/dec
 $x = 5;
-echo "++x: " . ++$x . "\n"; // 6
-echo "x++: " . $x++ . "\n"; // 6
-echo "x after: $x\n"; // 7
+check("pre-increment", ++$x, 6);
+check("post-increment returns old", $x++, 6);
+check("value after post-increment", $x, 7);
 
 $y = 10;
-echo "--y: " . --$y . "\n"; // 9
-echo "y--: " . $y-- . "\n"; // 9
-echo "y after: $y\n"; // 8
+check("pre-decrement", --$y, 9);
+check("post-decrement returns old", $y--, 9);
+check("value after post-decrement", $y, 8);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

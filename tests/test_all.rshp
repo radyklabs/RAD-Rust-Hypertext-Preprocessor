@@ -1,176 +1,88 @@
 <?rshp
-// Full Phase 1 test
-echo "=== Phase 1 Operators Test ===\n";
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
 
 // Power
-echo "2**3 = " . (2**3) . "\n"; // 8
-echo "5**2 = " . (5**2) . "\n"; // 25
+check("2**3", 2 ** 3, 8);
+check("5**2", 5 ** 2, 25);
 
 // Spaceship
-echo "1 <=> 2 = " . (1 <=> 2) . "\n"; // -1
-echo "2 <=> 2 = " . (2 <=> 2) . "\n"; // 0
-echo "3 <=> 2 = " . (3 <=> 2) . "\n"; // 1
+check("1 <=> 2", 1 <=> 2, -1);
+check("2 <=> 2", 2 <=> 2, 0);
+check("3 <=> 2", 3 <=> 2, 1);
 
 // Null coalescing
 $a = null;
-$b = $a ?? "default";
-echo "?? null: " . $b . "\n"; // "default"
-
+check("?? on null", $a ?? "default", "default");
 $c = "value";
-$d = $c ?? "default";
-echo "?? non-null: " . $d . "\n"; // "value"
+check("?? keeps non-null", $c ?? "default", "value");
 
 // Elvis
 $e = "";
-$f = $e ?: "fallback";
-echo "?: empty: " . $f . "\n"; // "fallback"
-
+check("?: on empty", $e ?: "fallback", "fallback");
 $g = "hello";
-$h = $g ?: "fallback";
-echo "?: truthy: " . $h . "\n"; // "hello"
+check("?: on truthy", $g ?: "fallback", "hello");
 
 // Ternary
 $i = 10;
-$j = $i > 5 ? "big" : "small";
-echo "?: ternary: " . $j . "\n"; // "big"
+check("ternary", $i > 5 ? "big" : "small", "big");
 
 // Null coalesce assign
 $b = null;
 $b ??= "default";
-echo "??= null: " . $b . "\n"; // "default"
-
-$c = "existing";
-$c ??= "default";
-echo "??= existing: " . $c . "\n"; // "existing"
+check("??= on null", $b, "default");
+$c2 = "existing";
+$c2 ??= "default";
+check("??= keeps existing", $c2, "existing");
 
 // Compound assign
 $a = 10;
-$a += 5; echo "+= : " . $a . "\n"; // 15
-$a -= 3; echo "-= : " . $a . "\n"; // 12
-$a *= 2; echo "*= : " . $a . "\n"; // 24
-$a /= 4; echo "/= : " . $a . "\n"; // 6
-$a %= 4; echo "%= : " . $a . "\n"; // 2
-$a .= "x"; echo ".= : " . $a . "\n"; // "6x"
+$a += 5; check("+=", $a, 15);
+$a -= 3; check("-=", $a, 12);
+$a *= 2; check("*=", $a, 24);
+$a /= 4; check("/=", $a, 6);
+$a %= 4; check("%=", $a, 2);
+$a .= "x"; check(".=", $a, "2x");
 
 // Instanceof
 class Base {}
 class Derived extends Base {}
 $obj = new Derived();
-echo "instanceof Base: " . ($obj instanceof Base ? "true" : "false") . "\n";
-echo "instanceof Derived: " . ($obj instanceof Derived ? "true" : "false") . "\n";
+check("instanceof parent", $obj instanceof Base, true);
+check("instanceof own", $obj instanceof Derived, true);
 
 // Casts
-$k = "123";
-$l = (int)$k;
-echo "(int)123: " . $l . "\n"; // 123
-
-$m = 3.14;
-$n = (int)$m;
-echo "(int)3.14: " . $n . "\n"; // 3
-
-$o = 42;
-$p = (string)$o;
-echo "(string)42: " . $p . "\n"; // "42"
+check("(int) from string", (int)"123", 123);
+check("(int) truncates float", (int)3.14, 3);
+check("(string) from int", (string)42, "42");
+check("(bool) from 0", (bool)0, false);
+check("(bool) from 1", (bool)1, true);
 
 // Pre/post increment
 $q = 5;
-echo "++q: " . ++$q . "\n"; // 6
-echo "q++: " . $q++ . "\n"; // 6
-echo "q after: " . $q . "\n"; // 7
+check("++q", ++$q, 6);
+check("q++ returns old", $q++, 6);
+check("q after", $q, 7);
 
 $r = 10;
-echo "--r: " . --$r . "\n"; // 9
-echo "r--: " . $r-- . "\n"; // 9
-echo "r after: " . $r . "\n"; // 8
+check("--r", --$r, 9);
+check("r-- returns old", $r--, 9);
+check("r after", $r, 8);
 
 // Error suppress
-$s = @(1/0);
-echo "@(1/0): " . ($s === null ? "null" : "not null") . "\n"; // null
+$s = @(1 / 0);
+check("@(1/0) yields null", $s === null, true);
 
-// Spaceship
-echo "1 <=> 2: " . (1 <=> 2) . "\n"; // -1
-echo "2 <=> 2: " . (2 <=> 2) . "\n"; // 0
-echo "3 <=> 2: " . (3 <=> 2) . "\n"; // 1
-
-// Null coalescing
-$a = null;
-$b = $a ?? "default";
-echo "?? null: " . $b . "\n"; // "default"
-
-$c = "value";
-$d = $c ?? "default";
-echo "?? non-null: " . $d . "\n"; // "value"
-
-// Elvis
-$e = "";
-$f = $e ?: "fallback";
-echo "?: empty: " . $f . "\n"; // "fallback"
-
-$g = "hello";
-$h = $g ?: "fallback";
-echo "?: truthy: " . $h . "\n"; // "hello"
-
-// Ternary
-$i = 10;
-$j = $i > 5 ? "big" : "small";
-echo "?: ternary: " . $j . "\n"; // "big"
-
-// Spaceship
-echo "1 <=> 2: " . (1 <=> 2) . "\n"; // -1
-echo "2 <=> 2: " . (2 <=> 2) . "\n"; // 0
-echo "3 <=> 2: " . (3 <=> 2) . "\n"; // 1
-
-// Instanceof
-class Base {}
-class Derived extends Base {}
-$obj = new Derived();
-echo "instanceof Base: " . ($obj instanceof Base ? "true" : "false") . "\n";
-echo "instanceof Derived: " . ($obj instanceof Derived ? "true" : "false") . "\n";
-
-// Casts
-$k = "123";
-$l = (int)$k;
-echo "(int)123: " . $l . "\n"; // 123
-
-$m = 3.14;
-$n = (int)$m;
-echo "(int)3.14: " . $n . "\n"; // 3
-
-$o = 42;
-$p = (string)$o;
-echo "(string)42: " . $p . "\n"; // "42"
-
-// Pre/post increment
-$q = 5;
-echo "++q: " . ++$q . "\n"; // 6
-echo "q++: " . $q++ . "\n"; // 6
-echo "q after: " . $q . "\n"; // 7
-
-$r = 10;
-echo "--r: " . --$r . "\n"; // 9
-echo "r--: " . $r-- . "\n"; // 9
-echo "r after: " . $r . "\n"; // 8
-
-// Error suppress
-$s = @(1/0);
-echo "@(1/0): " . ($s === null ? "null" : "not null") . "\n"; // null
-
-// Compound assign
-$a = 10;
-$a += 5; echo "+= : " . $a . "\n"; // 15
-$a -= 3; echo "-= : " . $a . "\n"; // 12
-$a *= 2; echo "*= : " . $a . "\n"; // 24
-$a /= 4; echo "/= : " . $a . "\n"; // 6
-$a %= 4; echo "%= : " . $a . "\n"; // 2
-$a .= "x"; echo ".= : " . $a . "\n"; // "6x"
-
-// Null coalesce assign
-$b = null;
-$b ??= "default";
-echo "??= null: " . $b . "\n"; // "default"
-
-$c = "existing";
-$c ??= "default";
-echo "??= existing: " . $c . "\n"; // "existing"
-
-echo "\n=== ALL TESTS PASSED ===\n";
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

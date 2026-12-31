@@ -1,12 +1,43 @@
 <?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) {
+        echo "ok   $label\n";
+    } else {
+        echo "FAIL $label\n";
+        $fail = $fail + 1;
+    }
+}
+
 $k = "123";
 $l = (int)$k;
-echo "Cast int: " . $l . "\n";
+check("cast string to int", $l, 123);
 
 $m = 3.14;
 $n = (int)$m;
-echo "Cast float to int: " . $n . "\n";
+check("cast float to int truncates", $n, 3);
 
 $o = 42;
 $p = (string)$o;
-echo "Cast int to string: " . $p . "\n";
+check("cast int to string", $p, "42");
+
+$empty = (bool)"";
+check("cast empty string to bool false", $empty, false);
+
+$nonempty = (bool)"x";
+check("cast non-empty string to bool true", $nonempty, true);
+
+$to_arr = (array)5;
+check("cast scalar to array", $to_arr, [5]);
+
+$to_obj = (object)["a" => 1];
+check("cast array to object prop", $to_obj->a, 1);
+$to_obj->b = 5;
+check("write prop on cast object", $to_obj->b, 5);
+
+if ($fail === 0) {
+    echo "ALL PASS\n";
+} else {
+    echo "$fail FAILED\n";
+}

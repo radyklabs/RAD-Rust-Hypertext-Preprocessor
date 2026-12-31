@@ -1435,19 +1435,11 @@ impl Interpreter {
                             .get(member)
                             .cloned()
                             .unwrap_or(Value::Null);
-                        let def = self
-                            .classes
-                            .get(&borrowed.class_name)
-                            .ok_or_else(|| {
-                                format!(
-                                    "[Runtime Error] Class '{}' tidak ditemukan",
-                                    borrowed.class_name
-                                )
-                            })?;
-                        if let Some(pdecl) = def
-                            .properties
-                            .iter()
-                            .find(|p| p.name == *member)
+                        // stdClass (hasil cast `(object)`) tidak terdaftar sebagai class —
+                        // object-nya hidup, jadi baca properti tetap sah; cek visibilitas
+                        // hanya bila deklarasinya memang ada.
+                        if let Some(def) = self.classes.get(&borrowed.class_name)
+                            && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
                         {
                             self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
                         }
@@ -4707,16 +4699,12 @@ impl Interpreter {
                             return Ok(());
                         }
                         let borrowed = obj_rc.borrow();
-                        let def = self
-                            .classes
-                            .get(&borrowed.class_name)
-                            .ok_or_else(|| {
-                                format!(
-                                    "[Runtime Error] Class '{}' tidak ditemukan",
-                                    borrowed.class_name
-                                )
-                            })?;
-                        if let Some(pdecl) = def.properties.iter().find(|p| p.name == *member) {
+                        // stdClass (hasil cast `(object)`) tidak terdaftar sebagai class —
+                        // tulis properti tetap sah; aturan readonly/visibilitas hanya
+                        // berlaku bila deklarasinya memang ada.
+                        if let Some(def) = self.classes.get(&borrowed.class_name)
+                            && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
+                        {
                             if pdecl.is_readonly || def.is_readonly {
                                 // ponytail: izinkan inisialisasi pertama bila nilai masih null
                                 // (promoted/readonly class); upgrade ke bitmap per-objek untuk
