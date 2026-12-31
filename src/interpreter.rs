@@ -2232,6 +2232,43 @@ impl Interpreter {
                     _ => Err("[Runtime Error] array_keys() hanya menerima array".to_string()),
                 }
             }
+            "array_key_first" => {
+                let arr = args.first().ok_or("[Runtime Error] array_key_first() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(match a.entries.first() {
+                        Some((ArrayKey::Int(i), _)) => Value::Int(*i),
+                        Some((ArrayKey::Str(s), _)) => Value::String(s.clone()),
+                        None => Value::Null,
+                    })),
+                    _ => Err("[Runtime Error] array_key_first() hanya menerima array".to_string()),
+                }
+            }
+            "array_key_last" => {
+                let arr = args.first().ok_or("[Runtime Error] array_key_last() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(match a.entries.last() {
+                        Some((ArrayKey::Int(i), _)) => Value::Int(*i),
+                        Some((ArrayKey::Str(s), _)) => Value::String(s.clone()),
+                        None => Value::Null,
+                    })),
+                    _ => Err("[Runtime Error] array_key_last() hanya menerima array".to_string()),
+                }
+            }
+            "range" => {
+                if args.len() < 2 { return Err("[Runtime Error] range() butuh 2 argumen ($start, $end)".to_string()); }
+                let start = args[0].to_radr_string().parse::<i64>().unwrap_or(0);
+                let end = args[1].to_radr_string().parse::<i64>().unwrap_or(0);
+                let step = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1).abs().max(1);
+                let mut out = RadrArray::new();
+                if start <= end {
+                    let mut i = start;
+                    while i <= end { out.push(Value::Int(i)); i += step; }
+                } else {
+                    let mut i = start;
+                    while i >= end { out.push(Value::Int(i)); i -= step; }
+                }
+                Ok(Some(Value::Array(out)))
+            }
             "array_values" => {
                 let arr = args
                     .first()
@@ -2367,6 +2404,44 @@ impl Interpreter {
             "strtolower" => {
                 let val = args.first().ok_or("[Runtime Error] strtolower() butuh 1 argumen")?;
                 Ok(Some(Value::String(val.to_radr_string().to_lowercase())))
+            }
+            "ucfirst" => {
+                let s = args.first().ok_or("[Runtime Error] ucfirst() butuh 1 argumen")?.to_radr_string();
+                let mut chars = s.chars();
+                let out = match chars.next() { Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(), None => String::new() };
+                Ok(Some(Value::String(out)))
+            }
+            "lcfirst" => {
+                let s = args.first().ok_or("[Runtime Error] lcfirst() butuh 1 argumen")?.to_radr_string();
+                let mut chars = s.chars();
+                let out = match chars.next() { Some(c) => c.to_lowercase().collect::<String>() + chars.as_str(), None => String::new() };
+                Ok(Some(Value::String(out)))
+            }
+            "ucwords" => {
+                let s = args.first().ok_or("[Runtime Error] ucwords() butuh 1 argumen")?.to_radr_string();
+                let mut out = String::with_capacity(s.len());
+                let mut cap = true;
+                for c in s.chars() {
+                    if c.is_whitespace() { cap = true; out.push(c); }
+                    else if cap { out.extend(c.to_uppercase()); cap = false; }
+                    else { out.push(c); }
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "strrev" => {
+                let s = args.first().ok_or("[Runtime Error] strrev() butuh 1 argumen")?.to_radr_string();
+                Ok(Some(Value::String(s.chars().rev().collect())))
+            }
+            "str_split" => {
+                let s = args.first().ok_or("[Runtime Error] str_split() butuh 1 argumen")?.to_radr_string();
+                let len = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i), _=>None }).unwrap_or(1);
+                if len < 1 { return Err("[Runtime Error] str_split() panjang harus >= 1".to_string()); }
+                let chars: Vec<char> = s.chars().collect();
+                let mut out = RadrArray::new();
+                for chunk in chars.chunks(len as usize) {
+                    out.push(Value::String(chunk.iter().collect()));
+                }
+                Ok(Some(Value::Array(out)))
             }
             "trim" => {
                 let val = args.first().ok_or("[Runtime Error] trim() butuh 1 argumen")?;
@@ -3848,6 +3923,53 @@ impl Interpreter {
             "is_string" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::String(_)))))),
             "is_array" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::Array(_)))))),
             "is_object" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::Object(_)))))),
+            "gettype" => {
+                let t = match args.first().unwrap_or(&Value::Null) {
+                    Value::Int(_) => "integer",
+                    Value::Float(_) => "double",
+                    Value::String(_) => "string",
+                    Value::Bool(_) => "boolean",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                    Value::Null => "NULL",
+                    Value::UserFunction{..} | Value::Closure{..} | Value::ArrowFn{..} => "object",
+                    Value::EnumCase(_) => "object",
+                    Value::DbConn(_) => "resource",
+                };
+                Ok(Some(Value::String(t.to_string())))
+            }
+            "intval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                let n = match v {
+                    Value::Int(i) => *i,
+                    Value::Float(f) => *f as i64,
+                    Value::Bool(b) => if *b { 1 } else { 0 },
+                    Value::String(s) => s.trim().parse::<i64>().or_else(|_| s.trim().parse::<f64>().map(|f| f as i64)).unwrap_or(0),
+                    Value::Array(a) => if a.entries.is_empty() { 0 } else { 1 },
+                    Value::Null => 0,
+                    _ => 1,
+                };
+                Ok(Some(Value::Int(n)))
+            }
+            "floatval" | "doubleval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                let n = match v {
+                    Value::Float(f) => *f,
+                    Value::Int(i) => *i as f64,
+                    Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                    Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                Ok(Some(Value::Float(n)))
+            }
+            "strval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                Ok(Some(Value::String(v.to_radr_string())))
+            }
+            "boolval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                Ok(Some(Value::Bool(v.is_truthy())))
+            }
             "is_callable" => {
                 let res = match args.first() {
                     Some(Value::UserFunction { .. }) | Some(Value::ArrowFn { .. }) => true,

@@ -1,0 +1,24 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) { global $fail; if ($got === $want) { echo "ok   $label\n"; } else { echo "FAIL $label\n"; $fail = $fail + 1; } }
+
+check("intval str", intval("42"), 42);
+check("intval float", intval(3.9), 3);
+check("floatval", floatval("3.5"), 3.5);
+check("strval", strval(10), "10");
+check("boolval 0", boolval(0), false);
+check("boolval 1", boolval(1), true);
+check("gettype int", gettype(1), "integer");
+check("gettype str", gettype("x"), "string");
+check("ucfirst", ucfirst("hello"), "Hello");
+check("lcfirst", lcfirst("Hello"), "hello");
+check("ucwords", ucwords("hello world"), "Hello World");
+check("strrev", strrev("abc"), "cba");
+$s = str_split("abcd", 2);
+check("str_split", $s[0] . $s[1], "abcd");
+check("array_key_first", array_key_first(["a"=>1,"b"=>2]), "a");
+check("array_key_last", array_key_last(["a"=>1,"b"=>2]), "b");
+$r = range(1, 3);
+check("range", $r[0] . $r[1] . $r[2], "123");
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }

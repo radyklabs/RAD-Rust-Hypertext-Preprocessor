@@ -17,6 +17,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Named arguments for user-defined functions, methods, static methods, and constructors (`name: value`, reorder/skip defaults).
 - First-class callable syntax `fn(...)` / `$obj->m(...)` / `Class::m(...)` (PHP 8.1).
 
+#### Standard library (Phase 5B, in progress)
+- Scalar conversion/introspection: `intval()`, `floatval()`/`doubleval()`, `strval()`, `boolval()`, `gettype()`.
+- String: `ucfirst()`, `lcfirst()`, `ucwords()`, `strrev()`, `str_split()`.
+- Array: `array_key_first()`, `array_key_last()`, `range()`.
+
 ### Fixed
 - Throw inside user-defined functions now propagates as catchable exception (`__RADR_THROW__`) instead of being stringified as uncaught.
 
