@@ -40,6 +40,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `HEAD` handled without response body (script/static/error responses).
 - Accept-aware error bodies: `Accept: application/json` -> JSON error envelope; otherwise HTML.
 - Header limits: max 100 headers / 64KB total -> `431 Request Header Fields Too Large`.
+- Session dir configurable via `RSHP_SESSION_DIR` (default temp dir).
+- README: desktop packaging/platform notes (macOS/Windows/Linux) + session dir note.
 
 ### Deferred (5B)
 - `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).

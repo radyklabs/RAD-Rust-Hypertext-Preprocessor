@@ -445,6 +445,9 @@ fn cookie_get(raw: &str, name: &str) -> Option<String> {
 }
 
 fn session_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RSHP_SESSION_DIR") && !dir.trim().is_empty() {
+        return PathBuf::from(dir);
+    }
     std::env::temp_dir().join("rshp_sessions")
 }
 

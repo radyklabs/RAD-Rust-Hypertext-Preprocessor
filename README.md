@@ -229,6 +229,16 @@ rshp desktop
 rshp desktop public/index.rshp --title "My App" --width 1200 --height 800
 ```
 
+Desktop packaging notes (by OS):
+
+| OS | Requirement | Window / icon notes |
+|---|---|---|
+| **macOS** | Built-in WKWebView | `Cmd+Q` closes the window; `--icon icon.png` sets the window icon; app bundling (`.app`) is not automated yet — ship the binary + a launcher script. |
+| **Windows** | WebView2 runtime (installed by default on Win10/11) | `.exe` runs standalone; set `icon` in `settings.json` or pass `--icon icon.png`; no console window suppression yet. |
+| **Linux** | WebKitGTK | Best-effort desktop target; `--icon` supported where the window manager honors it. |
+
+Session storage for the HTTP server defaults to `<temp>/rshp_sessions`; override with `RSHP_SESSION_DIR=/path/to/sessions`.
+
 ### 5) Useful commands
 
 ```bash
