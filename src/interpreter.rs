@@ -4063,10 +4063,13 @@ impl Interpreter {
             "random_bytes" => {
                 let len=args.first().ok_or("[Runtime Error] random_bytes() butuh 1 argumen")?.to_radr_string().parse::<usize>().unwrap_or(0);
                 let mut bytes=vec![0u8; len];
-                // ponytail: non-crypto PRNG from time+pid; upgrade to getrandom/os rng when needed.
-                let mut seed=Self::rand_u64();
-                for b in bytes.iter_mut() { seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17; *b = (seed & 0xff) as u8; }
-                Ok(Some(Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+                if getrandom::getrandom(&mut bytes).is_err() {
+                    let mut seed=Self::rand_u64();
+                    for b in bytes.iter_mut() { seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17; *b = (seed & 0xff) as u8; }
+                }
+                // Return raw bytes as string (PHP random_bytes returns binary string).
+                let out: String = bytes.iter().map(|b| *b as char).collect();
+                Ok(Some(Value::String(out)))
             }
 
             // --- SQLite Database Functions ---
