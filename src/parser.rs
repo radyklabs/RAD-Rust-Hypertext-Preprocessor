@@ -1223,6 +1223,8 @@ impl Parser {
             "final", "try", "catch", "finally", "throw", "include", "include_once",
             "require", "require_once", "die", "exit", "true", "false", "null",
             "and", "or", "xor", "not", "as", "yield", "from", "clone", "print",
+            "__LINE__", "__FILE__", "__DIR__", "__FUNCTION__", "__CLASS__",
+            "__METHOD__", "__NAMESPACE__", "__TRAIT__",
         ];
         let mut out = String::with_capacity(s.len() * 2);
         let chars: Vec<char> = s.chars().collect();

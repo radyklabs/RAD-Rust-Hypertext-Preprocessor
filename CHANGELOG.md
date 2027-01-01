@@ -63,6 +63,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `preg_last_error()` tracks invalid-pattern errors (minimal state).
 - `is_uploaded_file()`/`move_uploaded_file()` validate upload temp-file path (name prefix + temp dir + regular file), not just substring match.
 - `random_bytes()` uses OS CSPRNG (`getrandom`) with fallback.
+- `${__LINE__}`/`${__FILE__}`/other magic constants no longer mis-prefixed in string interpolation preprocessing.
 - Closure/arrow function dynamic calls support named arguments (resolved by parameter signature).
 - Nullsafe chain propagation: after `?->` short-circuits to null, subsequent `->` access also stays null-safe in the same chain.
 - HTTP request/header line reads are capped (16KB request line, 8KB header line) to avoid unbounded memory growth before limit checks.
