@@ -252,7 +252,10 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         for (k, v) in &post_array.entries {
             request_array.set(k.clone(), v.clone());
         }
-        // $_COOKIE merged into $_REQUEST? PHP default request_order GPC; keep simple: don't override.
+        // Merge cookies into $_REQUEST (minimal GPC behavior).
+        for (k, v) in &cookie_array.entries {
+            request_array.set(k.clone(), v.clone());
+        }
         let mut server_array = RadrArray::new();
         server_array.set(
             ArrayKey::Str("REQUEST_METHOD".to_string()),
