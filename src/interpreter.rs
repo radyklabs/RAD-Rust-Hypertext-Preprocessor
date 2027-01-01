@@ -95,6 +95,7 @@ pub struct Interpreter {
     function_stack: Vec<String>,
     last_json_error: i64,
     last_json_error_msg: String,
+    last_preg_error: i64,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -400,24 +401,30 @@ fn php_var_export(v:&Value, indent:usize)->String {
 }
 
 impl Interpreter {
-    fn php_regex(pat: &str) -> Result<regex::Regex, String> {
+    fn php_regex(&mut self, pat: &str) -> Result<regex::Regex, String> {
         // ponytail: strip PCRE delimiters /.../flags; supports i,m,s flags only.
         let bytes = pat.as_bytes();
-        if bytes.len() >= 2 {
-            let delim = bytes[0] as char;
-            let is_delim = !delim.is_alphanumeric() && delim != '\\';
-            if is_delim && let Some(last) = pat.rfind(delim) && last > 0 {
-                let body = &pat[1..last];
-                let flags = &pat[last+1..];
-                let mut prefix = String::new();
-                if flags.contains('i') { prefix.push_str("(?i)"); }
-                if flags.contains('m') { prefix.push_str("(?m)"); }
-                if flags.contains('s') { prefix.push_str("(?s)"); }
-                let final_pat = format!("{}{}", prefix, body);
-                return regex::Regex::new(&final_pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e));
+        let compiled = (|| {
+            if bytes.len() >= 2 {
+                let delim = bytes[0] as char;
+                let is_delim = !delim.is_alphanumeric() && delim != '\\';
+                if is_delim && let Some(last) = pat.rfind(delim) && last > 0 {
+                    let body = &pat[1..last];
+                    let flags = &pat[last+1..];
+                    let mut prefix = String::new();
+                    if flags.contains('i') { prefix.push_str("(?i)"); }
+                    if flags.contains('m') { prefix.push_str("(?m)"); }
+                    if flags.contains('s') { prefix.push_str("(?s)"); }
+                    let final_pat = format!("{}{}", prefix, body);
+                    return regex::Regex::new(&final_pat).map_err(|e| e.to_string());
+                }
             }
+            regex::Regex::new(pat).map_err(|e| e.to_string())
+        })();
+        match compiled {
+            Ok(re) => { self.last_preg_error = 0; Ok(re) }
+            Err(e) => { self.last_preg_error = 1; Err(format!("[Runtime Error] preg: regex tidak valid: {}", e)) }
         }
-        regex::Regex::new(pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e))
     }
 
     fn new_session_id() -> String {
@@ -483,6 +490,7 @@ impl Interpreter {
             function_stack: Vec::new(),
             last_json_error: 0,
             last_json_error_msg: "No error".to_string(),
+            last_preg_error: 0,
         };
         // Predefined constants (values from php-src)
         interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
@@ -3688,7 +3696,7 @@ impl Interpreter {
             "preg_match" => {
                 let pat = args.first().ok_or("[Runtime Error] preg_match() butuh pattern")?.to_radr_string();
                 let subject = args.get(1).ok_or("[Runtime Error] preg_match() butuh subject")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 let found = re.captures(&subject);
                 if let Some(ref caps) = found && args.len() >= 3 {
                     let mut arr = RadrArray::new();
@@ -3712,7 +3720,7 @@ impl Interpreter {
             "preg_match_all" => {
                 let pat = args.first().ok_or("[Runtime Error] preg_match_all() butuh pattern")?.to_radr_string();
                 let subject = args.get(1).ok_or("[Runtime Error] preg_match_all() butuh subject")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 let mut full = RadrArray::new();
                 let mut count: i64 = 0;
                 for caps in re.captures_iter(&subject) {
@@ -3726,7 +3734,7 @@ impl Interpreter {
                 let pat = args.first().ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
                 let repl = args.get(1).ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
                 let subject = args.get(2).ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 // ponytail: $1/$0 backrefs not translated; literal replacement
                 let out = re.replace_all(&subject, repl.as_str()).into_owned();
                 Ok(Some(Value::String(out)))
@@ -3734,7 +3742,7 @@ impl Interpreter {
             "preg_split" => {
                 let pat = args.first().ok_or("[Runtime Error] preg_split() butuh 2 argumen")?.to_radr_string();
                 let subject = args.get(1).ok_or("[Runtime Error] preg_split() butuh 2 argumen")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 let mut out = RadrArray::new();
                 for part in re.split(&subject) { out.push(Value::String(part.to_string())); }
                 Ok(Some(Value::Array(out)))
@@ -3751,7 +3759,7 @@ impl Interpreter {
                 }
                 Ok(Some(Value::String(out)))
             }
-            "preg_last_error" => Ok(Some(Value::Int(0))),
+            "preg_last_error" => Ok(Some(Value::Int(self.last_preg_error))),
 
             // --- Phase 2: Filesystem/Path/IO ---
             "file_get_contents" => {
