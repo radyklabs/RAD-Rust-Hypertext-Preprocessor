@@ -1136,10 +1136,13 @@ impl Parser {
         let mut i = 0;
         let mut current_literal = String::new();
 
-        while i < raw.len() {
-            let c = raw.as_bytes()[i] as char;
-            if c == '$' && i + 1 < raw.len() {
-                let next = raw.as_bytes()[i + 1] as char;
+        // Iterasi per-CHAR (bukan per-byte) agar UTF-8 multi-byte tidak
+        // salah re-encode menjadi Latin-1 (bug: `é` -> "Ã©").
+        let chars: Vec<char> = raw.chars().collect();
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '$' && i + 1 < chars.len() {
+                let next = chars[i + 1];
                 if crate::lexer::Lexer::is_ident_start(next) {
                     // Interpolasi: `$var`
                     if !current_literal.is_empty() {
@@ -1148,10 +1151,10 @@ impl Parser {
                     }
                     i += 1; // skip `$`
                     let start = i;
-                    while i < raw.len() && crate::lexer::Lexer::is_ident_continue(raw.as_bytes()[i] as char) {
+                    while i < chars.len() && crate::lexer::Lexer::is_ident_continue(chars[i]) {
                         i += 1;
                     }
-                    let var_name = raw[start..i].to_string();
+                    let var_name: String = chars[start..i].iter().collect();
                     if !var_name.is_empty() {
                         parts.push(Expr::Variable(var_name));
                     }
@@ -1163,10 +1166,10 @@ impl Parser {
                     }
                     i += 2; // skip `${`
                     let start = i;
-                    while i < raw.len() && raw.as_bytes()[i] as char != '}' {
+                    while i < chars.len() && chars[i] != '}' {
                         i += 1;
                     }
-                    let expr_str = raw[start..i].to_string();
+                    let expr_str: String = chars[start..i].iter().collect();
                     if let Some(expr_content) = expr_str.strip_prefix("EXPR:")
                         && !expr_content.is_empty()
                     {
@@ -1222,36 +1225,35 @@ impl Parser {
             "and", "or", "xor", "not", "as", "yield", "from", "clone", "print",
         ];
         let mut out = String::with_capacity(s.len() * 2);
+        let chars: Vec<char> = s.chars().collect();
         let mut i = 0;
-        let bytes = s.as_bytes();
-        while i < bytes.len() {
-            let c = bytes[i] as char;
-                if c == '$' {
-                    // Already a variable reference, copy as-is
-                    out.push('$');
-                    i += 1;
-                    // Copy the identifier part
-                    while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
-                        out.push(bytes[i] as char);
-                        i += 1;
-                    }
-                } else if c.is_ascii_alphabetic() || c == '_' {
-                let start = i;
-                while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '$' {
+                // Already a variable reference, copy as-is
+                out.push('$');
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    out.push(chars[i]);
                     i += 1;
                 }
-                let ident = &s[start..i];
-                    // Peek ahead to see if this is a function call (followed by '(')
-                    let mut j = i;
-                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                        j += 1;
-                    }
-                    let is_func_call = j < bytes.len() && bytes[j] == b'(';
-                    if keywords.contains(&ident) || is_func_call {
-                    out.push_str(ident);
+            } else if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                // Peek ahead to see if this is a function call (followed by '(')
+                let mut j = i;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let is_func_call = j < chars.len() && chars[j] == '(';
+                if keywords.contains(&ident.as_str()) || is_func_call {
+                    out.push_str(&ident);
                 } else {
                     out.push('$');
-                    out.push_str(ident);
+                    out.push_str(&ident);
                 }
             } else {
                 out.push(c);

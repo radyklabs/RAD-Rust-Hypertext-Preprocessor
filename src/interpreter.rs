@@ -84,6 +84,8 @@ pub struct Interpreter {
     pub session_data: HashMap<String, HashMap<String, Value>>,
     pub session_id: Option<String>,
     pub session_started: bool,
+    /// Set when session_destroy() dipanggil; server harus menghapus file sesi.
+    pub session_destroyed: bool,
     // Phase 4: namespace resolution
     current_namespace: Option<String>,
     use_aliases: HashMap<String, String>,
@@ -418,6 +420,16 @@ impl Interpreter {
         regex::Regex::new(pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e))
     }
 
+    fn new_session_id() -> String {
+        // Crypto-grade random bytes when available.
+        let mut bytes = [0u8; 16];
+        if getrandom::getrandom(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        }
+        // Fallback (non-crypto) keeps runtime usable.
+        format!("{:016x}{:016x}", Self::rand_u64(), Self::rand_u64())
+    }
+
     fn rand_u64() -> u64 {
         // ponytail: xorshift seeded from time+pid; not crypto-grade (random_int shares it)
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -462,6 +474,7 @@ impl Interpreter {
             session_data: HashMap::new(),
             session_id: None,
             session_started: false,
+            session_destroyed: false,
             current_namespace: None,
             use_aliases: HashMap::new(),
             use_function_aliases: HashMap::new(),
@@ -553,11 +566,70 @@ impl Interpreter {
             },
         );
 
+        // Throwable hierarchy (minimal PHP-8-compatible base)
+        self.classes.insert(
+            "Throwable".to_string(),
+            ClassDef {
+                _name: "Throwable".to_string(),
+                parent: None,
+                interfaces: Vec::new(),
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                properties: Vec::new(),
+                methods: HashMap::new(),
+            },
+        );
+        self.classes.insert(
+            "Error".to_string(),
+            ClassDef {
+                _name: "Error".to_string(),
+                parent: Some("Throwable".to_string()),
+                interfaces: Vec::new(),
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                properties: vec![
+                    PropertyDecl {
+                        name: "message".to_string(),
+                        visibility: Visibility::Public,
+                        is_static: false,
+                        is_readonly: false,
+                        type_hint: None,
+                        default: Some(Expr::Literal(Literal::String(String::new()))),
+                    },
+                    PropertyDecl {
+                        name: "code".to_string(),
+                        visibility: Visibility::Public,
+                        is_static: false,
+                        is_readonly: false,
+                        type_hint: None,
+                        default: Some(Expr::Literal(Literal::Int(0))),
+                    },
+                ],
+                methods: base_methods.clone(),
+            },
+        );
+        for sub in ["TypeError", "ArgumentCountError"] {
+            self.classes.insert(
+                sub.to_string(),
+                ClassDef {
+                    _name: sub.to_string(),
+                    parent: Some("Error".to_string()),
+                    is_abstract: false,
+                    is_final: false,
+                    is_readonly: false,
+                    interfaces: Vec::new(),
+                    properties: Vec::new(),
+                    methods: HashMap::new(),
+                },
+            );
+        }
         self.classes.insert(
             "Exception".to_string(),
             ClassDef {
                 _name: "Exception".to_string(),
-                parent: None,
+                parent: Some("Throwable".to_string()),
                 interfaces: Vec::new(),
                 is_abstract: false,
                 is_final: false,
@@ -1917,7 +1989,7 @@ impl Interpreter {
     fn push_args(&mut self, arg: &Arg, out: &mut Vec<Value>) -> Result<(), String> {
         if arg.name.is_some() {
             // named args are resolved in bind_params/eval_call_named; should not reach here
-            return Err("[Runtime Error] Named argument tidak didukung di konteks ini".to_string());
+            return self.throw_runtime_error("[Runtime Error] Named argument tidak didukung di konteks ini");
         }
         if let Expr::Spread(inner) = &arg.value {
             let val = self.eval_expr(inner)?;
@@ -1952,7 +2024,7 @@ impl Interpreter {
                     Value::UserFunction { params, .. } => params.clone(),
                     Value::Closure { params, .. } => params.clone(),
                     Value::ArrowFn { params, .. } => params.clone(),
-                    _ => return Err(format!("[Runtime Error] Named arguments tidak didukung untuk callable '{}'", callee)),
+                    _ => return self.throw_runtime_error(&format!("Named arguments not supported for callable '{}'", callee)),
                 };
                 let args = self.resolve_call_args(&params, arg_exprs)?;
                 self.function_stack.push(resolved.clone());
@@ -1966,7 +2038,7 @@ impl Interpreter {
                     Value::UserFunction { params, .. } => params.clone(),
                     Value::Closure { params, .. } => params.clone(),
                     Value::ArrowFn { params, .. } => params.clone(),
-                    _ => return Err(format!("[Runtime Error] Named arguments tidak didukung untuk callable '{}'", callee)),
+                    _ => return self.throw_runtime_error(&format!("Named arguments not supported for callable '{}'", callee)),
                 };
                 let args = self.resolve_call_args(&params, arg_exprs)?;
                 self.function_stack.push(callee.to_string());
@@ -1974,7 +2046,7 @@ impl Interpreter {
                 self.function_stack.pop();
                 return r;
             }
-            return Err(format!("[Runtime Error] Named arguments tidak didukung untuk builtin/function '{}'", callee));
+            return self.throw_runtime_error(&format!("Named arguments not supported for builtin/function '{}'", callee));
         }
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg_expr in arg_exprs {
@@ -3506,16 +3578,17 @@ impl Interpreter {
             "session_start" => {
                 if self.session_started { return Ok(Some(Value::Bool(true))); }
                 if self.session_id.is_none() {
-                    let id = format!("{:x}", Self::rand_u64());
-                    self.session_id = Some(id.clone());
+                    self.session_id = Some(Self::new_session_id());
                 }
                 self.session_started = true;
+                self.session_destroyed = false;
                 Ok(Some(Value::Bool(true)))
             }
             "session_destroy" => {
                 if let Some(ref id) = self.session_id { self.session_data.remove(id); }
                 self.session_started = false;
-                self.session_id = None;
+                self.session_destroyed = true;
+                // session_id tetap diisi agar server bisa hapus file cookie-id ini.
                 Ok(Some(Value::Bool(true)))
             }
             "session_id" => {
@@ -5713,15 +5786,15 @@ impl Interpreter {
                     }
                 }
                 let Some(i) = found else {
-                    return Err(format!("[Runtime Error] Named argument '${}' tidak cocok dengan parameter manapun", name));
+                    return self.throw_runtime_error(&format!("Unknown named parameter ${}", name));
                 };
                 if out[i].is_some() {
-                    return Err(format!("[Runtime Error] Argumen '{}' diberikan lebih dari sekali", name));
+                    return self.throw_runtime_error(&format!("Named parameter ${} overwrites previous argument", name));
                 }
                 out[i] = Some(self.eval_arg_value(arg)?);
             } else {
                 if saw_named {
-                    return Err("[Runtime Error] Argumen posisional tidak boleh setelah named argument".to_string());
+                    return self.throw_runtime_error("Cannot use positional argument after named argument");
                 }
                 // spread handled separately by caller for simple cases; here treat as positional
                 if let Expr::Spread(inner) = &arg.value {
@@ -5753,18 +5826,47 @@ impl Interpreter {
                 }
             }
         }
-        // fill defaults
+        // fill defaults / missing-required validation
         let mut final_args: Vec<Value> = Vec::with_capacity(out.len());
         for (i, v) in out.into_iter().enumerate() {
             if let Some(val) = v { final_args.push(val); }
             else if let Some(p) = params.get(i) {
                 if let Some(def) = &p.default { final_args.push(self.eval_expr(def)?); }
-                else { final_args.push(Value::Null); }
+                else {
+                    let msg = format!("Too few arguments: parameter '${}' is required", p.name);
+                    let exc = self.make_exception("ArgumentCountError", &msg);
+                    self.pending_exception = Some(exc);
+                    return Err("__RADR_THROW__".to_string());
+                }
             } else {
                 final_args.push(Value::Null);
             }
         }
         Ok(final_args)
+    }
+
+    fn throw_runtime_error<T>(&mut self, msg: &str) -> Result<T, String> {
+        let exc = self.make_exception("Error", msg);
+        self.pending_exception = Some(exc);
+        Err("__RADR_THROW__".to_string())
+    }
+
+    fn make_exception(&mut self, class: &str, message: &str) -> Value {
+        if !self.classes.contains_key(class) {
+            self.try_autoload(class).ok();
+        }
+        if self.classes.contains_key(class)
+            && let Ok(v) = self.instantiate_class(class, vec![Value::String(message.to_string())]) {
+                return v;
+            }
+        // fallback to Exception
+        if let Ok(v) = self.instantiate_class("Exception", vec![Value::String(message.to_string())]) {
+            return v;
+        }
+        let mut props = HashMap::new();
+        props.insert("message".to_string(), Value::String(message.to_string()));
+        props.insert("code".to_string(), Value::Int(0));
+        Value::Object(Rc::new(RefCell::new(RadrObject { class_name: class.to_string(), properties: props })))
     }
 
     fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &mut HashMap<String, Value>) -> Result<(), String> {

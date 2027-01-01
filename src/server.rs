@@ -356,7 +356,7 @@ fn execute_radr_web(
     interpreter.set_global("_FILES", Value::Array(files_vars));
     interpreter.set_global("_SERVER", Value::Array(server_vars));
     // load session from cookie (file-backed)
-    let sid = cookie_get(&cookie_header, "RSHPSESSID");
+    let sid = cookie_get(&cookie_header, "RSHPSESSID").filter(|id| is_valid_session_id(id));
     if let Some(ref id) = sid {
         interpreter.session_id = Some(id.clone());
         if let Some(map) = load_session_file(id) {
@@ -376,18 +376,21 @@ fn execute_radr_web(
         Err(e) => return Err(e),
     };
 
-    // persist session if started
-    if interpreter.session_started {
+    // persist / destroy session
+    if interpreter.session_destroyed {
+        if let Some(ref id) = interpreter.session_id {
+            delete_session_file(id);
+            result.1.push(("Set-Cookie".to_string(), "RSHPSESSID=deleted; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".to_string()));
+        }
+    } else if interpreter.session_started {
         if interpreter.session_id.is_none() {
-            let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-            interpreter.session_id = Some(id);
+            interpreter.session_id = Some(interpreter_new_session_id());
         }
         if let Some(ref id) = interpreter.session_id {
             if let Ok(Value::Array(arr)) = interpreter.get_var("_SESSION") {
                 let map: HashMap<String, Value> = arr.entries.into_iter().map(|(k,v)| match k { ArrayKey::Str(s)=>(s,v), ArrayKey::Int(i)=>(i.to_string(),v) }).collect();
                 save_session_file(id, &map);
             }
-            // set cookie if not already present
             let has_cookie = cookie_get(&cookie_header, "RSHPSESSID").is_some();
             let has_set = result.1.iter().any(|(k,v)| k.eq_ignore_ascii_case("Set-Cookie") && v.contains("RSHPSESSID="));
             if !has_cookie && !has_set {
@@ -410,18 +413,39 @@ fn resolve_safe_path(root_dir: &Path, raw_path: &str) -> Option<PathBuf> {
         }
     }
 
-    if full_path.is_dir() {
-        let index_radr = full_path.join("index.rshp");
+    // Canonicalisasi root & target: tolak symlink yang keluar dari document root.
+    let canon_root = fs::canonicalize(root_dir).ok()?;
+    let target = if full_path.exists() {
+        fs::canonicalize(&full_path).ok()?
+    } else {
+        // Path belum ada: canonicalize ancestor terdekat yang ada, lalu
+        // pastikan tidak keluar dari root lewat symlink di ancestor tsb.
+        let mut ancestor = full_path.clone();
+        while !ancestor.exists() {
+            if !ancestor.pop() { return None; }
+        }
+        let canon_ancestor = fs::canonicalize(&ancestor).ok()?;
+        let missing = full_path.strip_prefix(&ancestor).ok()?;
+        let joined = canon_ancestor.join(missing);
+        if joined.starts_with(&canon_root) { return Some(joined); }
+        return None;
+    };
+    if !target.starts_with(&canon_root) {
+        return None;
+    }
+
+    if target.is_dir() {
+        let index_radr = target.join("index.rshp");
         if index_radr.exists() {
             return Some(index_radr);
         }
-        let index_html = full_path.join("index.html");
+        let index_html = target.join("index.html");
         if index_html.exists() {
             return Some(index_html);
         }
     }
 
-    Some(full_path)
+    Some(target)
 }
 
 fn parse_cookie_header(raw: &str) -> RadrArray {
@@ -442,6 +466,11 @@ fn cookie_get(raw: &str, name: &str) -> Option<String> {
         if let Some((k,v)) = part.split_once('=') && k.trim() == name { return Some(v.trim().to_string()); }
     }
     None
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    let len = id.len();
+    (16..=128).contains(&len) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn session_dir() -> PathBuf {
@@ -474,6 +503,18 @@ fn save_session_file(id: &str, map: &HashMap<String, Value>) {
     let mut obj = serde_json::Map::new();
     for (k,v) in map { obj.insert(k.clone(), value_to_json(v)); }
     let _ = fs::write(session_file_path(id), serde_json::Value::Object(obj).to_string());
+}
+
+fn delete_session_file(id: &str) {
+    let _ = fs::remove_file(session_file_path(id));
+}
+
+fn interpreter_new_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        return bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    }
+    format!("{:016x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64)
 }
 
 fn value_to_json(v: &Value) -> serde_json::Value {
@@ -805,5 +846,21 @@ mod tests {
         let root = std::env::temp_dir();
         assert!(resolve_safe_path(&root, "/../../etc/passwd").is_none());
         assert!(resolve_safe_path(&root, "/index.rshp").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_safe_path_blocks_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("rshp_sym_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", root.join("leak.txt")).unwrap();
+
+        assert!(resolve_safe_path(&root, "/leak.txt").is_none());
+        // path yang belum ada di dalam root tetap lolos
+        let normal = resolve_safe_path(&root, "/missing.txt");
+        assert!(normal.is_some());
+        let _ = fs::remove_dir_all(&root);
     }
 }
