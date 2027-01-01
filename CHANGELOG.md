@@ -62,6 +62,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `setcookie()` supports basic options (expires/max-age, path, domain, secure, httponly, samesite).
 - `preg_last_error()` tracks invalid-pattern errors (minimal state).
 - `is_uploaded_file()`/`move_uploaded_file()` validate upload temp-file path (name prefix + temp dir + regular file), not just substring match.
+- Early HTTP rejects (405/414/OPTIONS/431/413/403) are access-logged; multipart temp upload filenames are unique to avoid collisions.
 - `random_bytes()` uses OS CSPRNG (`getrandom`) with fallback.
 - `${__LINE__}`/`${__FILE__}`/other magic constants no longer mis-prefixed in string interpolation preprocessing.
 - Closure/arrow function dynamic calls support named arguments (resolved by parameter signature).

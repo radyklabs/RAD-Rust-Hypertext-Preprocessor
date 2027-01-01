@@ -134,14 +134,17 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     let is_head = method == "HEAD";
     let allowed = ["GET","HEAD","POST","PUT","DELETE","PATCH","OPTIONS"];
     if !allowed.contains(&method.as_str()) {
+        log_request(&method, &raw_uri, 405, started);
         send_response_full(&mut stream, is_head, 405, &[("Content-Type".into(),"text/plain; charset=utf-8".into()),("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into())], b"405 Method Not Allowed")?;
         return Ok(());
     }
     if raw_uri.len() > 8192 {
+        log_request(&method, &raw_uri, 414, started);
         send_response_full(&mut stream, is_head, 414, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"414 URI Too Long")?;
         return Ok(());
     }
     if method == "OPTIONS" {
+        log_request(&method, &raw_uri, 204, started);
         send_response_full(&mut stream, is_head, 204, &[("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into()),("Content-Length".into(),"0".into())], b"")?;
         return Ok(());
     }
@@ -169,6 +172,7 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         }
         header_bytes += header_line.len();
         if header_bytes > MAX_HEADER_BYTES || headers.len() >= MAX_HEADERS {
+            log_request(&method, &raw_uri, 431, started);
             send_response_full(&mut stream, is_head, 431, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"431 Request Header Fields Too Large")?;
             return Ok(());
         }
@@ -195,6 +199,7 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     let mut raw_body_bytes: Vec<u8> = Vec::new();
     if content_length > 0 {
         if content_length > MAX_BODY {
+            log_request(&method, &raw_uri, 413, started);
             send_response_full(&mut stream, is_head, 413, &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())], b"413 Payload Too Large")?;
             return Ok(());
         }
@@ -211,6 +216,7 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     let target_file = match resolve_safe_path(root_dir, raw_path) {
         Some(path) => path,
         None => {
+            log_request(&method, &raw_uri, 403, started);
             send_error(&mut stream, is_head, wants_json, 403, "403 Forbidden", "Forbidden")?;
             return Ok(());
         }
@@ -639,7 +645,9 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> (RadrArray, RadrArray) {
             }
             if let Some(fname) = filename {
                 // save temp file
-                let tmp = std::env::temp_dir().join(format!("rshp_upload_{}_{}", std::process::id(), fname.replace(['/', '\\'], "_")));
+                let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                let safe_name = fname.replace(['/', '\\'], "_");
+                let tmp = std::env::temp_dir().join(format!("rshp_upload_{}_{}_{}", std::process::id(), unique, safe_name));
                 let _ = fs::write(&tmp, content);
                 let mut farr = RadrArray::new();
                 farr.set(ArrayKey::Str("name".into()), Value::String(fname));
