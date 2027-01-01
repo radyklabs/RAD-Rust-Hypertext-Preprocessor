@@ -3919,24 +3919,45 @@ impl Interpreter {
                 let ini = args.first().ok_or("[Runtime Error] parse_ini_string() butuh 1 argumen")?.to_radr_string();
                 let mut arr = RadrArray::new();
                 let mut section: Option<String> = None;
-                for line in ini.lines() {
-                    let line = line.trim();
+                for raw in ini.lines() {
+                    let mut line = raw.trim();
                     if line.is_empty() || line.starts_with(';') || line.starts_with('#') { continue; }
+                    // strip inline comment when unquoted
+                    if !line.starts_with('[') {
+                        let mut in_q = false;
+                        let mut qch = '"';
+                        let mut cut = line.len();
+                        for (i,c) in line.char_indices() {
+                            if (c == '"' || c == '\'') && (!in_q || c == qch) { in_q = !in_q; qch = c; }
+                            if !in_q && (c == ';' || c == '#') { cut = i; break; }
+                        }
+                        line = line[..cut].trim();
+                    }
+                    if line.is_empty() { continue; }
                     if line.starts_with('[') && line.ends_with(']') {
-                        section = Some(line[1..line.len()-1].to_string());
+                        section = Some(line[1..line.len()-1].trim().to_string());
                         arr.set(ArrayKey::Str(section.clone().unwrap()), Value::Array(RadrArray::new()));
                         continue;
                     }
                     if let Some((k,v)) = line.split_once('=') {
-                        let key = k.trim().to_string();
-                        let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                        let value = if val == "true" { Value::Bool(true) } else if val == "false" { Value::Bool(false) } else if let Ok(i)=val.parse::<i64>() { Value::Int(i) } else { Value::String(val) };
-                        if let Some(sec) = &section {
-                            if let Some((_, Value::Array(sec_arr))) = arr.entries.iter_mut().find(|(kk,_)| matches!(kk, ArrayKey::Str(s) if s==sec)) {
-                                sec_arr.set(ArrayKey::Str(key), value);
-                            }
+                        let key_raw = k.trim().to_string();
+                        let val_raw = v.trim();
+                        let val = if (val_raw.starts_with('"') && val_raw.ends_with('"')) || (val_raw.starts_with('\'') && val_raw.ends_with('\'')) {
+                            val_raw[1..val_raw.len()-1].to_string()
+                        } else { val_raw.to_string() };
+                        let value = if val.eq_ignore_ascii_case("true") { Value::Bool(true) } else if val.eq_ignore_ascii_case("false") { Value::Bool(false) } else if let Ok(i)=val.parse::<i64>() { Value::Int(i) } else { Value::String(val) };
+                        let is_array = key_raw.ends_with("[]");
+                        let key = if is_array { key_raw[..key_raw.len()-2].to_string() } else { key_raw };
+                        let target: &mut RadrArray = if let Some(sec) = &section {
+                            if let Some((_, Value::Array(sec_arr))) = arr.entries.iter_mut().find(|(kk,_)| matches!(kk, ArrayKey::Str(s) if s==sec)) { sec_arr } else { &mut arr }
+                        } else { &mut arr };
+                        if is_array {
+                            // append
+                            let mut existing = match target.get(&ArrayKey::Str(key.clone())) { Some(Value::Array(a)) => a.clone(), _ => RadrArray::new() };
+                            existing.push(value);
+                            target.set(ArrayKey::Str(key), Value::Array(existing));
                         } else {
-                            arr.set(ArrayKey::Str(key), value);
+                            target.set(ArrayKey::Str(key), value);
                         }
                     }
                 }
