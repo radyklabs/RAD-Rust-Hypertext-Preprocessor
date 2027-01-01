@@ -2248,7 +2248,7 @@ impl Interpreter {
                 let json_val = Self::radr_to_json(val);
                 match serde_json::to_string(&json_val) {
                     Ok(out) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Value::String(out))) }
-                    Err(e) => { self.last_json_error = 5; self.last_json_error_msg = e.to_string(); Err(format!("[JSON Error] Gagal encode JSON: {}", e)) }
+                    Err(e) => { self.last_json_error = 5; self.last_json_error_msg = e.to_string(); Ok(Some(Value::Bool(false))) }
                 }
             }
             "json_decode" => {
