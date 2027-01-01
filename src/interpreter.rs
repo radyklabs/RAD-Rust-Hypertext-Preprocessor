@@ -1425,10 +1425,18 @@ impl Interpreter {
             }
             Expr::DynamicCall { callee, args } => {
                 let callable = self.eval_expr(callee)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    let params = match &callable {
+                        Value::UserFunction { params, .. } | Value::Closure { params, .. } => params.clone(),
+                        Value::ArrowFn { params, .. } => params.clone(),
+                        _ => { return self.throw_runtime_error("Named arguments not supported for this callable"); }
+                    };
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 self.invoke_callable(callable, eval_args)
             }
             Expr::Spread(inner) => self.eval_expr(inner),

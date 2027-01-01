@@ -1735,6 +1735,7 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, String> {
+        let mut nullsafe_chain = false;
         loop {
             if self.match_kind(&TokenKind::Increment) {
                 expr = Expr::PostIncrement(Box::new(expr));
@@ -1758,34 +1759,25 @@ impl Parser {
                     let args = self.parse_call_args()?;
                     if Self::is_first_class_callable(&args) {
                         expr = Expr::ClosureFromMethod { object: Box::new(expr), method: member };
+                    } else if nullsafe_chain {
+                        expr = Expr::NullsafeMethodCall { object: Box::new(expr), method: member, args };
                     } else {
-                        expr = Expr::MethodCall {
-                            object: Box::new(expr),
-                            method: member,
-                            args,
-                        };
+                        expr = Expr::MethodCall { object: Box::new(expr), method: member, args };
                     }
+                } else if nullsafe_chain {
+                    expr = Expr::NullsafeMemberAccess { object: Box::new(expr), member };
                 } else {
-                    expr = Expr::MemberAccess {
-                        object: Box::new(expr),
-                        member,
-                    };
+                    expr = Expr::MemberAccess { object: Box::new(expr), member };
                 }
             } else if self.match_kind(&TokenKind::NullsafeArrow) {
+                nullsafe_chain = true;
                 let member =
                     self.expect_identifier("Diharapkan nama properti atau method setelah '?->'")?;
                 if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
-                    expr = Expr::NullsafeMethodCall {
-                        object: Box::new(expr),
-                        method: member,
-                        args,
-                    };
+                    expr = Expr::NullsafeMethodCall { object: Box::new(expr), method: member, args };
                 } else {
-                    expr = Expr::NullsafeMemberAccess {
-                        object: Box::new(expr),
-                        member,
-                    };
+                    expr = Expr::NullsafeMemberAccess { object: Box::new(expr), member };
                 }
             } else {
                 break;
