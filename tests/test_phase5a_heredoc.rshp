@@ -1,0 +1,24 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) { global $fail; if ($got === $want) { echo "ok   $label\n"; } else { echo "FAIL $label\n"; $fail = $fail + 1; } }
+
+$a = <<<TXT
+hello
+world
+TXT;
+check("heredoc basic", $a, "hello\nworld");
+
+$name = "Z";
+$b = <<<TXT
+hi $name
+TXT;
+check("heredoc interp", $b, "hi Z");
+
+// nowdoc: no interpolation ($name stays literal)
+$c = <<<'TXT'
+hi $name
+TXT;
+check("nowdoc no interp", $c === "hi Z", false);
+check("nowdoc keeps dollar", str_contains($c, "name"), true);
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }

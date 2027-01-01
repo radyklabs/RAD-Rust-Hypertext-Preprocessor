@@ -1,5 +1,5 @@
 use crate::ast::{
-    ArrayEntry, ArrayPatternEntry, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
+    Arg, ArrayEntry, ArrayPatternEntry, Attribute, BinaryOp, CatchClause, CompoundAssignOp, EnumCaseDecl, Expr,
     IncludeKind, Literal, MatchArm, MethodDecl, MethodSignature, Param, PropertyDecl, Stmt,
     SwitchCase, TypeHint, UnaryOp, UseImport, Visibility,
 };
@@ -26,6 +26,8 @@ impl Parser {
     // --- Parsing Statements ---
 
     fn parse_statement(&mut self) -> Result<Stmt, String> {
+        // PHP 8 attributes: accepted and ignored at runtime
+        let _attrs = self.parse_attributes()?;
         match &self.peek().kind {
             TokenKind::RawHtml(_) => {
                 if let TokenKind::RawHtml(html) = self.advance().kind.clone() {
@@ -538,6 +540,8 @@ impl Parser {
         let mut methods = Vec::new();
 
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
+            // attributes on members: accepted, runtime ignored
+            let _member_attrs = self.parse_attributes()?;
             if self.match_kind(&TokenKind::Use) {
                 let mut used = self.parse_identifier_list()?;
                 self.expect(&TokenKind::Semicolon, "Diharapkan ';' setelah 'use Trait'")?;
@@ -1083,6 +1087,7 @@ impl Parser {
         let mut params = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
+                let _param_attrs = self.parse_attributes()?;
                 let variadic = self.match_kind(&TokenKind::Ellipsis);
                 // Constructor property promotion: `public`/`private`/`protected` [+ `readonly`]
                 let mut promotion_visibility = None;
@@ -1131,10 +1136,13 @@ impl Parser {
         let mut i = 0;
         let mut current_literal = String::new();
 
-        while i < raw.len() {
-            let c = raw.as_bytes()[i] as char;
-            if c == '$' && i + 1 < raw.len() {
-                let next = raw.as_bytes()[i + 1] as char;
+        // Iterasi per-CHAR (bukan per-byte) agar UTF-8 multi-byte tidak
+        // salah re-encode menjadi Latin-1 (bug: `é` -> "Ã©").
+        let chars: Vec<char> = raw.chars().collect();
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '$' && i + 1 < chars.len() {
+                let next = chars[i + 1];
                 if crate::lexer::Lexer::is_ident_start(next) {
                     // Interpolasi: `$var`
                     if !current_literal.is_empty() {
@@ -1143,10 +1151,10 @@ impl Parser {
                     }
                     i += 1; // skip `$`
                     let start = i;
-                    while i < raw.len() && crate::lexer::Lexer::is_ident_continue(raw.as_bytes()[i] as char) {
+                    while i < chars.len() && crate::lexer::Lexer::is_ident_continue(chars[i]) {
                         i += 1;
                     }
-                    let var_name = raw[start..i].to_string();
+                    let var_name: String = chars[start..i].iter().collect();
                     if !var_name.is_empty() {
                         parts.push(Expr::Variable(var_name));
                     }
@@ -1158,10 +1166,10 @@ impl Parser {
                     }
                     i += 2; // skip `${`
                     let start = i;
-                    while i < raw.len() && raw.as_bytes()[i] as char != '}' {
+                    while i < chars.len() && chars[i] != '}' {
                         i += 1;
                     }
-                    let expr_str = raw[start..i].to_string();
+                    let expr_str: String = chars[start..i].iter().collect();
                     if let Some(expr_content) = expr_str.strip_prefix("EXPR:")
                         && !expr_content.is_empty()
                     {
@@ -1215,38 +1223,39 @@ impl Parser {
             "final", "try", "catch", "finally", "throw", "include", "include_once",
             "require", "require_once", "die", "exit", "true", "false", "null",
             "and", "or", "xor", "not", "as", "yield", "from", "clone", "print",
+            "__LINE__", "__FILE__", "__DIR__", "__FUNCTION__", "__CLASS__",
+            "__METHOD__", "__NAMESPACE__", "__TRAIT__",
         ];
         let mut out = String::with_capacity(s.len() * 2);
+        let chars: Vec<char> = s.chars().collect();
         let mut i = 0;
-        let bytes = s.as_bytes();
-        while i < bytes.len() {
-            let c = bytes[i] as char;
-                if c == '$' {
-                    // Already a variable reference, copy as-is
-                    out.push('$');
-                    i += 1;
-                    // Copy the identifier part
-                    while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
-                        out.push(bytes[i] as char);
-                        i += 1;
-                    }
-                } else if c.is_ascii_alphabetic() || c == '_' {
-                let start = i;
-                while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '$' {
+                // Already a variable reference, copy as-is
+                out.push('$');
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    out.push(chars[i]);
                     i += 1;
                 }
-                let ident = &s[start..i];
-                    // Peek ahead to see if this is a function call (followed by '(')
-                    let mut j = i;
-                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                        j += 1;
-                    }
-                    let is_func_call = j < bytes.len() && bytes[j] == b'(';
-                    if keywords.contains(&ident) || is_func_call {
-                    out.push_str(ident);
+            } else if c.is_ascii_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let ident: String = chars[start..i].iter().collect();
+                // Peek ahead to see if this is a function call (followed by '(')
+                let mut j = i;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let is_func_call = j < chars.len() && chars[j] == '(';
+                if keywords.contains(&ident.as_str()) || is_func_call {
+                    out.push_str(&ident);
                 } else {
                     out.push('$');
-                    out.push_str(ident);
+                    out.push_str(&ident);
                 }
             } else {
                 out.push(c);
@@ -1256,14 +1265,56 @@ impl Parser {
         out
     }
     /// Dipanggil setelah '(' dikonsumsi; mengembalikan argumen sampai ')'.
-    fn parse_call_args(&mut self) -> Result<Vec<Expr>, String> {
+    /// Parse and consume PHP 8 attributes: #[Name, Name(args)] — accepted, runtime ignored.
+    fn parse_attributes(&mut self) -> Result<Vec<Attribute>, String> {
+        let mut attrs = Vec::new();
+        while self.match_kind(&TokenKind::AttributeStart) {
+            loop {
+                let name = self.parse_qualified_name_any("Diharapkan nama atribut")?;
+                let args = if self.match_kind(&TokenKind::LParen) {
+                    self.parse_call_args()?
+                } else {
+                    Vec::new()
+                };
+                attrs.push(Attribute { name, args });
+                if !self.match_kind(&TokenKind::Comma) { break; }
+            }
+            self.expect(&TokenKind::RBracket, "Diharapkan ']' penutup atribut")?;
+        }
+        Ok(attrs)
+    }
+
+    fn parse_call_args(&mut self) -> Result<Vec<Arg>, String> {
         let mut args = Vec::new();
         if !self.check(&TokenKind::RParen) {
             loop {
                 if self.match_kind(&TokenKind::Ellipsis) {
-                    args.push(Expr::Spread(Box::new(self.parse_expression()?)));
+                    // first-class callable syntax: f(...) — ellipsis immediately before ')'
+                    if self.check(&TokenKind::RParen) && args.is_empty() {
+                        self.advance(); // ')'
+                        return Ok(vec![Arg { name: None, value: Expr::Spread(Box::new(Expr::Literal(Literal::Null))) }]);
+                    }
+                    args.push(Arg { name: None, value: Expr::Spread(Box::new(self.parse_expression()?)) });
                 } else {
-                    args.push(self.parse_expression()?);
+                    // named arg: identifier ':' expr (but not class-const-like cases; keep conservative)
+                    let named = if let TokenKind::Identifier(name) = self.peek().kind.clone() {
+                        // lookahead: Identifier followed by Colon is a named arg
+                        if matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Colon)) {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(name) = named {
+                        self.advance(); // identifier
+                        self.advance(); // ':'
+                        let value = self.parse_expression()?;
+                        args.push(Arg { name: Some(name), value });
+                    } else {
+                        args.push(Arg { name: None, value: self.parse_expression()? });
+                    }
                 }
                 if !self.match_kind(&TokenKind::Comma) {
                     break;
@@ -1272,6 +1323,10 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen, "Diharapkan ')' setelah argumen")?;
         Ok(args)
+    }
+
+    fn is_first_class_callable(args: &[Arg]) -> bool {
+        args.len() == 1 && matches!(&args[0], Arg { name: None, value: Expr::Spread(inner) } if matches!(inner.as_ref(), Expr::Literal(Literal::Null)))
     }
 
     /// `function ($x) use ($tax) { ... }` sebagai ekspresi.
@@ -1682,6 +1737,7 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, mut expr: Expr) -> Result<Expr, String> {
+        let mut nullsafe_chain = false;
         loop {
             if self.match_kind(&TokenKind::Increment) {
                 expr = Expr::PostIncrement(Box::new(expr));
@@ -1703,16 +1759,27 @@ impl Parser {
                     self.expect_identifier("Diharapkan nama properti atau method setelah '->'")?;
                 if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
-                    expr = Expr::MethodCall {
-                        object: Box::new(expr),
-                        method: member,
-                        args,
-                    };
+                    if Self::is_first_class_callable(&args) {
+                        expr = Expr::ClosureFromMethod { object: Box::new(expr), method: member };
+                    } else if nullsafe_chain {
+                        expr = Expr::NullsafeMethodCall { object: Box::new(expr), method: member, args };
+                    } else {
+                        expr = Expr::MethodCall { object: Box::new(expr), method: member, args };
+                    }
+                } else if nullsafe_chain {
+                    expr = Expr::NullsafeMemberAccess { object: Box::new(expr), member };
                 } else {
-                    expr = Expr::MemberAccess {
-                        object: Box::new(expr),
-                        member,
-                    };
+                    expr = Expr::MemberAccess { object: Box::new(expr), member };
+                }
+            } else if self.match_kind(&TokenKind::NullsafeArrow) {
+                nullsafe_chain = true;
+                let member =
+                    self.expect_identifier("Diharapkan nama properti atau method setelah '?->'")?;
+                if self.match_kind(&TokenKind::LParen) {
+                    let args = self.parse_call_args()?;
+                    expr = Expr::NullsafeMethodCall { object: Box::new(expr), method: member, args };
+                } else {
+                    expr = Expr::NullsafeMemberAccess { object: Box::new(expr), member };
                 }
             } else {
                 break;
@@ -1763,6 +1830,11 @@ impl Parser {
                     });
                 }
                 Ok(Expr::Variable(name))
+            }
+            TokenKind::Throw => {
+                self.advance();
+                let expr = self.parse_expression()?;
+                Ok(Expr::Throw(Box::new(expr)))
             }
             TokenKind::New => {
                 self.advance();
@@ -1884,11 +1956,15 @@ impl Parser {
                             self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
                         if self.match_kind(&TokenKind::LParen) {
                             let args = self.parse_call_args()?;
-                            Ok(Expr::StaticCall {
-                                class_name: name,
-                                method: member_name,
-                                args,
-                            })
+                            if Self::is_first_class_callable(&args) {
+                                Ok(Expr::ClosureFromStatic { class_name: name.clone(), method: member_name })
+                            } else {
+                                Ok(Expr::StaticCall {
+                                    class_name: name,
+                                    method: member_name,
+                                    args,
+                                })
+                            }
                         } else {
                             Ok(Expr::StaticAccess {
                                 class_name: name,
@@ -1919,11 +1995,15 @@ impl Parser {
                             self.expect_identifier("Diharapkan nama member statis setelah '::'")?;
                         if self.match_kind(&TokenKind::LParen) {
                             let args = self.parse_call_args()?;
-                            Ok(Expr::StaticCall {
-                                class_name: name,
-                                method: member_name,
-                                args,
-                            })
+                            if Self::is_first_class_callable(&args) {
+                                Ok(Expr::ClosureFromStatic { class_name: name.clone(), method: member_name })
+                            } else {
+                                Ok(Expr::StaticCall {
+                                    class_name: name,
+                                    method: member_name,
+                                    args,
+                                })
+                            }
                         } else {
                             Ok(Expr::StaticAccess {
                                 class_name: name,
@@ -1933,7 +2013,11 @@ impl Parser {
                     }
                 } else if self.match_kind(&TokenKind::LParen) {
                     let args = self.parse_call_args()?;
-                    Ok(Expr::Call { callee: name, args })
+                    if Self::is_first_class_callable(&args) {
+                        Ok(Expr::ClosureFromFunction(name))
+                    } else {
+                        Ok(Expr::Call { callee: name, args })
+                    }
                 } else if name == "__LINE__" {
                     Ok(Expr::Literal(Literal::Int(line as i64)))
                 } else {
@@ -2093,13 +2177,9 @@ impl Parser {
 
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.is_at_end() {
-            let patterns = if let TokenKind::Identifier(ref id) = self.peek().kind {
-                if id == "default" {
-                    self.advance();
-                    None
-                } else {
-                    Some(self.parse_match_patterns()?)
-                }
+            let patterns = if self.check(&TokenKind::Default) {
+                self.advance();
+                None
             } else {
                 Some(self.parse_match_patterns()?)
             };

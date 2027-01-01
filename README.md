@@ -24,7 +24,7 @@
 | Category | Features |
 |----------|----------|
 | **Templating** | First-class HTML templating with `<?rshp ... ?>` code blocks, mixed HTML mode |
-| **HTTP Server** | Built-in zero-config dev server (`rshp serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_SERVER` |
+| **HTTP Server** | Built-in zero-config dev server (`rshp serve`) with static assets, routing, `$_GET`/`$_POST`/`$_REQUEST`/`$_COOKIE`/`$_FILES`/`$_SERVER` (`HTTP_*`), multipart uploads, file-backed sessions |
 | **Database** | Embedded SQLite via `rusqlite` with parameterized queries (`db_exec`, `db_query`) |
 | **Syntax** | PHP 8.1+: `match`, arrow functions, enums, traits, union catch, `??`, `??=`, `**`, `<=>`, casts, `instanceof`, string interpolation, `declare(strict_types=1)` |
 | **OOP** | Classes, inheritance, interfaces, traits, pure/backed enums, exceptions, `public`/`protected`/`private`, `abstract`/`final`/`readonly`, type hints + return types, constructor promotion, anonymous classes, magic methods, Late Static Binding |
@@ -64,34 +64,186 @@ Source Code (.rshp)
 
 ## 🚀 Quick Start
 
+### Choose your path
+
+| Goal | Use |
+|---|---|
+| **Use RSHP as a runtime** (run `.rshp` apps locally or on a VPS) | Download a release binary |
+| **Develop RSHP itself / build from source** | Clone + `cargo build --release` |
+
 ### Prerequisites
 
-- [Rust toolchain](https://rustup.rs/) 1.85+ (edition 2024)
-- Windows 10/11 (WebView2) or macOS (WKWebView) for desktop mode; Linux supported for CLI/server
+- **Production/runtime (binary):** Windows 10/11, macOS, or Linux (x86_64/aarch64 where provided). Desktop mode needs WebView2 (Windows) or WKWebView (macOS).
+- **Development (source build):** [Rust toolchain](https://rustup.rs/) 1.85+ (edition 2024).
 
-### Installation
+---
+
+## Installation
+
+### Production / real use (recommended)
+
+Download the binary for your OS from [GitHub Releases](https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/releases/latest), then place it on your `PATH`.
+
+```bash
+# Linux (x86_64)
+curl -L -o rshp https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/releases/latest/download/rshp-linux-x86_64
+chmod +x rshp
+sudo mv rshp /usr/local/bin/rshp
+rshp --version
+```
+
+```bash
+# macOS (aarch64)
+curl -L -o rshp https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor/releases/latest/download/rshp-macos-aarch64
+chmod +x rshp
+sudo mv rshp /usr/local/bin/rshp
+rshp --version
+```
 
 ```powershell
-# Clone and build
+# Windows (PowerShell) — download the .exe from Releases, then:
+.\rshp-windows-x86_64.exe --version
+# Optional: rename to rshp.exe and add its folder to PATH
+```
+
+Verify checksums with `checksums-sha256.txt` from the same release.
+
+### Development (build from source)
+
+```bash
 git clone https://github.com/radyklabs/RAD-Rust-Hypertext-Preprocessor.git
 cd RAD-Rust-Hypertext-Preprocessor
 cargo build --release
+./target/release/rshp --version
 ```
 
-### Usage
+Windows:
 
 ```powershell
-# Run a script
-.\target\release\rshp.exe path\to\script.rshp
+cargo build --release
+.\target\release\rshp.exe --version
+```
 
-# Run the test suite
-Get-ChildItem tests\*.rshp | ForEach-Object { .\target\release\rshp.exe $_.FullName }
+---
 
-# Start development HTTP server (serves public/ and index.rshp by default)
-.\target\release\rshp.exe serve
+## Usage
 
-# Run desktop application mode
-.\target\release\rshp.exe desktop
+### 1) Run a script (local / dev)
+
+```bash
+rshp run hello.rshp
+# or
+rshp hello.rshp
+```
+
+### 2) Run as a local web app (development)
+
+`rshp serve` serves `.rshp` files from a document root (default: `public/`, default entry: `index.rshp`).
+
+Scaffold a starter app:
+
+```bash
+rshp init myapp
+rshp serve myapp/public --port 8080
+```
+
+```bash
+# serve ./public on http://127.0.0.1:8080
+rshp serve
+
+# explicit root + port + host
+rshp serve ./public --host 127.0.0.1 --port 8080
+# optional JSON access log
+RSHP_ACCESS_LOG=json rshp serve ./public --host 127.0.0.1 --port 8080
+```
+
+Project config (`settings.json` in working dir or next to the binary) can set defaults:
+
+```json
+{
+  "mode": "serve",
+  "server": { "host": "127.0.0.1", "port": 8080, "root": "public" }
+}
+```
+
+### 3) Run on a VPS (production-style)
+
+RSHP is a single binary with a built-in HTTP server and embedded SQLite (no PHP/Apache/MySQL required for the default setup).
+
+```bash
+# on the VPS (Linux example)
+sudo mkdir -p /opt/myapp
+sudo cp -r public /opt/myapp/public
+sudo cp rshp /usr/local/bin/rshp
+
+# run (bind to localhost; put a reverse proxy in front for public HTTPS)
+cd /opt/myapp
+rshp serve ./public --host 127.0.0.1 --port 8080
+```
+
+Recommended VPS layout:
+
+```text
+/opt/myapp/
+  rshp                 # binary (or installed in /usr/local/bin)
+  settings.json        # optional
+  public/
+    index.rshp
+    ...
+  app.db               # SQLite file (created by your app)
+```
+
+Run as a service (systemd example):
+
+```ini
+# /etc/systemd/system/rshp-app.service
+[Unit]
+Description=RSHP App
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/myapp
+ExecStart=/usr/local/bin/rshp serve /opt/myapp/public --host 127.0.0.1 --port 8080
+Restart=on-failure
+User=www-data
+Group=www-data
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now rshp-app
+sudo systemctl status rshp-app
+```
+
+Put Nginx/Caddy in front for HTTPS/domain routing if exposing to the internet. RSHP can also bind `0.0.0.0`, but a reverse proxy is recommended for TLS and process isolation.
+
+### 4) Desktop mode
+
+```bash
+rshp desktop
+# or with options
+rshp desktop public/index.rshp --title "My App" --width 1200 --height 800
+```
+
+Desktop packaging notes (by OS):
+
+| OS | Requirement | Window / icon notes |
+|---|---|---|
+| **macOS** | Built-in WKWebView | `Cmd+Q` closes the window; `--icon icon.png` sets the window icon; app bundling (`.app`) is not automated yet — ship the binary + a launcher script. |
+| **Windows** | WebView2 runtime (installed by default on Win10/11) | `.exe` runs standalone; set `icon` in `settings.json` or pass `--icon icon.png`; no console window suppression yet. |
+| **Linux** | WebKitGTK | Best-effort desktop target; `--icon` supported where the window manager honors it. |
+
+Session storage for the HTTP server defaults to `<temp>/rshp_sessions`; override with `RSHP_SESSION_DIR=/path/to/sessions`. `session_regenerate_id()` rotates session IDs (and server rotates cookie + removes old file). JSON `application/json` request bodies (object root) populate `$_POST`.
+
+### 5) Useful commands
+
+```bash
+rshp --version
+rshp --help
 ```
 
 ---
@@ -112,9 +264,9 @@ $status = match ($code) {
     default => 'error'
 };
 
-// Arrow functions (invoke via call_user_func; $fn() call syntax is not available yet)
+// Arrow functions (first-class callable / variable call)
 $double = fn($x) => $x * 2;
-$answer = call_user_func($double, 21); // 42
+$answer = $double(21); // 42
 
 // Enums (Pure & Backed)
 enum Status: string {

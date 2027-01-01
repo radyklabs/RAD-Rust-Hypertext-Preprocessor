@@ -1,0 +1,21 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) { echo "ok   $label\n"; }
+    else { echo "FAIL $label\n"; $fail = $fail + 1; }
+}
+
+class P { public $x = 1; public function m($v) { return $v + 1; } public function me() { return $this; } }
+$p = new P();
+$null = null;
+
+check("nullsafe prop on null", $null?->x, null);
+check("nullsafe method on null", $null?->m(1), null);
+check("nullsafe prop on obj", $p?->x, 1);
+check("nullsafe method on obj", $p?->m(2), 3);
+check("chained nullsafe on null", $null?->x?->y, null);
+check("nullsafe then normal chain", $p?->me()->x, 1);
+check("nullsafe method returns null", $null?->m(1)?->x, null);
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }

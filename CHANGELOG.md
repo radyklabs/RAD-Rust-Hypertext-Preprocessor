@@ -6,6 +6,80 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+Backward-compatible Phase 5A language additions (nullsafe `?->`, throw expression, heredoc/nowdoc, named arguments, first-class callable syntax, attributes accepted) + throw-propagation bugfix + Phase 5B stdlib core + Phase 5C web runtime hardening (core) + Phase 6A partial server/JSON transport. No breaking API/CLI/config changes.
+
+### Added
+
+#### Language (Phase 5A, core)
+- Nullsafe operator `?->` for property/method access (short-circuits to `null` when left side is `null`).
+- `throw` as expression (`Expr::Throw`) — usable in `??`/`?:`/`match` arms and other expression positions.
+- Heredoc/nowdoc strings (`<<<LABEL` / `<<<'LABEL'`), with interpolation for heredoc and literal body for nowdoc.
+- Named arguments for user-defined functions, methods, static methods, and constructors (`name: value`, reorder/skip defaults).
+- First-class callable syntax `fn(...)` / `$obj->m(...)` / `Class::m(...)` (PHP 8.1).
+- PHP 8 attributes `#[Attr]` / `#[Attr(args)]` accepted on declarations/params/members (parsed and ignored; not stored/reflected at runtime).
+
+#### Standard library (Phase 5B, core)
+- Scalar conversion/introspection: `intval()`, `floatval()`/`doubleval()`, `strval()`, `boolval()`, `gettype()`.
+- String: `ucfirst()`, `lcfirst()`, `ucwords()`, `strrev()`, `str_split()`, `str_shuffle()`, `chunk_split()`, `wordwrap()`.
+- Array: `array_key_first()`, `array_key_last()`, `range()`, `array_walk()`, `array_replace()` (`usort` existed pre-5B).
+- Regex: `preg_quote()`, `preg_last_error()`.
+- JSON: `json_last_error()`, `json_last_error_msg()` now track real decode/encode/validate error state.
+- Validation: `filter_var()` minimal (VALIDATE_INT/EMAIL/URL/BOOLEAN, SANITIZE_NUMBER_INT/EMAIL, default pass-through).
+- Misc: `parse_ini_string()`.
+
+#### Web runtime (Phase 5C, in progress)
+- Cookie header parsed into `$_COOKIE`.
+- Request headers exposed as `$_SERVER['HTTP_*']`.
+- Request body size limit (8MB) -> `413 Payload Too Large`.
+- `multipart/form-data` parsing -> `$_POST` + `$_FILES` (tmp upload file); added `is_uploaded_file()` / `move_uploaded_file()`.
+- File-backed session persistence (`/tmp/rshp_sessions/<id>.json`) keyed by `RSHPSESSID` cookie; session saved on request end when started.
+- `session_regenerate_id()` builtin (rotate session id; optional `delete_old=true` drops old data; server rotates cookie and removes old session file).
+- HTTP hardening (minimal): read timeout, method allowlist + `OPTIONS`/`405`, URI length limit (`414`), explicit `Connection: close`, status-text map fixed (no unknown->200).
+- Static file serving: `ETag` (weak) + `If-None-Match` / `If-Modified-Since` -> `304 Not Modified`; `Cache-Control: no-cache`.
+- Request access logging with latency (`[status] METHOD URI 12.3ms`), optional JSON lines via `RSHP_ACCESS_LOG=json`.
+- New CLI: `rshp init [folder]` scaffolds `settings.json`, `public/`, `public/index.rshp`.
+- `HEAD` handled without response body (script/static/error responses).
+- Accept-aware error bodies: `Accept: application/json` -> JSON error envelope; otherwise HTML.
+- Header limits: max 100 headers / 64KB total -> `431 Request Header Fields Too Large`.
+- Session dir configurable via `RSHP_SESSION_DIR` (default temp dir).
+- README: desktop packaging/platform notes (macOS/Windows/Linux) + session dir note.
+- `$_SERVER` now also exposes `SCRIPT_NAME`/`PHP_SELF`, `QUERY_STRING`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `SERVER_PORT`, `SERVER_PROTOCOL`, `DOCUMENT_ROOT`.
+- `application/json` request bodies (object root) are parsed into `$_POST` (minimal JSON-body support).
+
+### Deferred (5B)
+- `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).
+- `DateTimeImmutable` class (large object model; prefer procedural `date_*` additions when needed).
+- Full `filter_var` flag/option matrices; `mb_*`/intl.
+
+### Fixed
+- Throw inside user-defined functions now propagates as catchable exception (`__RADR_THROW__`) instead of being stringified as uncaught.
+- UTF-8 string literals/interpolated strings no longer double-encode multibyte chars (parser char-iteration fix).
+- `Throwable`/`Error`/`TypeError`/`ArgumentCountError` base hierarchy added; `catch (Throwable ...)` now matches exceptions.
+- Missing required named/positional arguments now throw catchable `ArgumentCountError`; named-arg misuse throws catchable `Error`.
+- `session_destroy()` now deletes persisted session file, clears session cookie, and resets `$_SESSION`; session IDs generated with crypto RNG and cookie IDs validated.
+- `session_regenerate_id()` rotates the session id, migrates session data (default) or drops it (`delete_old=true`), and the server removes the old session file and re-issues the `RSHPSESSID` cookie.
+- `range()` supports single-char ranges and rejects step=0.
+- `array_walk()` passes key and optional userdata to callback.
+- `intval()` parses leading numeric prefix (PHP-like) and accepts base arg.
+- `chunk_split("")` returns empty string (PHP parity).
+- `FILTER_*` common constants registered for `filter_var()`.
+- `setcookie()` supports basic options (expires/max-age, path, domain, secure, httponly, samesite).
+- `preg_last_error()` tracks invalid-pattern errors (minimal state).
+- `is_uploaded_file()`/`move_uploaded_file()` validate upload temp-file path (name prefix + temp dir + regular file), not just substring match.
+- Early HTTP rejects (405/414/OPTIONS/431/413/403) are access-logged; multipart temp upload filenames are unique to avoid collisions.
+- `$_REQUEST` now includes cookie values (minimal GPC merge).
+- Query/multipart field parsing supports `name[]` and `name[key]` (one-level) array fields; multipart parser enforces a max part count.
+- `json_encode()` returns `false` and sets `json_last_error()` on encode failure (instead of fatal).
+- `parse_ini_string()` strips inline comments and supports `key[]` array entries (minimal).
+- `random_bytes()` returns binary-safe bytes from OS CSPRNG (`getrandom`); `strlen`/`bin2hex`/`base64_*`/hash builtins handle byte strings.
+- Global `[]` indexed assignment uses global-bound scope correctly (array append in global-bound function context).
+- `${__LINE__}`/`${__FILE__}`/other magic constants no longer mis-prefixed in string interpolation preprocessing.
+- Closure/arrow function dynamic calls support named arguments (resolved by parameter signature).
+- Nullsafe chain propagation: after `?->` short-circuits to null, subsequent `->` access also stays null-safe in the same chain.
+- HTTP request/header line reads are capped (16KB request line, 8KB header line) to avoid unbounded memory growth before limit checks.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

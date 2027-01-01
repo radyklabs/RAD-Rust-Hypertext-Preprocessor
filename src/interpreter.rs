@@ -1,5 +1,5 @@
 use crate::ast::{
-    BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, Param,
+    Arg, BinaryOp, CompoundAssignOp, Expr, IncludeKind, Literal, MethodDecl, MethodSignature, Param,
     PropertyDecl, Stmt, TypeHint, UnaryOp, Visibility,
 };
 use crate::lexer::Lexer;
@@ -84,6 +84,8 @@ pub struct Interpreter {
     pub session_data: HashMap<String, HashMap<String, Value>>,
     pub session_id: Option<String>,
     pub session_started: bool,
+    /// Set when session_destroy() dipanggil; server harus menghapus file sesi.
+    pub session_destroyed: bool,
     // Phase 4: namespace resolution
     current_namespace: Option<String>,
     use_aliases: HashMap<String, String>,
@@ -91,6 +93,9 @@ pub struct Interpreter {
     use_const_aliases: HashMap<String, String>,
     autoloaders: Vec<Value>,
     function_stack: Vec<String>,
+    last_json_error: i64,
+    last_json_error_msg: String,
+    last_preg_error: i64,
 }
 
 fn plain_params(names: &[&str]) -> Vec<Param> {
@@ -396,24 +401,40 @@ fn php_var_export(v:&Value, indent:usize)->String {
 }
 
 impl Interpreter {
-    fn php_regex(pat: &str) -> Result<regex::Regex, String> {
+    fn php_regex(&mut self, pat: &str) -> Result<regex::Regex, String> {
         // ponytail: strip PCRE delimiters /.../flags; supports i,m,s flags only.
         let bytes = pat.as_bytes();
-        if bytes.len() >= 2 {
-            let delim = bytes[0] as char;
-            let is_delim = !delim.is_alphanumeric() && delim != '\\';
-            if is_delim && let Some(last) = pat.rfind(delim) && last > 0 {
-                let body = &pat[1..last];
-                let flags = &pat[last+1..];
-                let mut prefix = String::new();
-                if flags.contains('i') { prefix.push_str("(?i)"); }
-                if flags.contains('m') { prefix.push_str("(?m)"); }
-                if flags.contains('s') { prefix.push_str("(?s)"); }
-                let final_pat = format!("{}{}", prefix, body);
-                return regex::Regex::new(&final_pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e));
+        let compiled = (|| {
+            if bytes.len() >= 2 {
+                let delim = bytes[0] as char;
+                let is_delim = !delim.is_alphanumeric() && delim != '\\';
+                if is_delim && let Some(last) = pat.rfind(delim) && last > 0 {
+                    let body = &pat[1..last];
+                    let flags = &pat[last+1..];
+                    let mut prefix = String::new();
+                    if flags.contains('i') { prefix.push_str("(?i)"); }
+                    if flags.contains('m') { prefix.push_str("(?m)"); }
+                    if flags.contains('s') { prefix.push_str("(?s)"); }
+                    let final_pat = format!("{}{}", prefix, body);
+                    return regex::Regex::new(&final_pat).map_err(|e| e.to_string());
+                }
             }
+            regex::Regex::new(pat).map_err(|e| e.to_string())
+        })();
+        match compiled {
+            Ok(re) => { self.last_preg_error = 0; Ok(re) }
+            Err(e) => { self.last_preg_error = 1; Err(format!("[Runtime Error] preg: regex tidak valid: {}", e)) }
         }
-        regex::Regex::new(pat).map_err(|e| format!("[Runtime Error] preg: regex tidak valid: {}", e))
+    }
+
+    fn new_session_id() -> String {
+        // Crypto-grade random bytes when available.
+        let mut bytes = [0u8; 16];
+        if getrandom::getrandom(&mut bytes).is_ok() {
+            return bytes.iter().map(|b| format!("{:02x}", b)).collect();
+        }
+        // Fallback (non-crypto) keeps runtime usable.
+        format!("{:016x}{:016x}", Self::rand_u64(), Self::rand_u64())
     }
 
     fn rand_u64() -> u64 {
@@ -460,12 +481,16 @@ impl Interpreter {
             session_data: HashMap::new(),
             session_id: None,
             session_started: false,
+            session_destroyed: false,
             current_namespace: None,
             use_aliases: HashMap::new(),
             use_function_aliases: HashMap::new(),
             use_const_aliases: HashMap::new(),
             autoloaders: Vec::new(),
             function_stack: Vec::new(),
+            last_json_error: 0,
+            last_json_error_msg: "No error".to_string(),
+            last_preg_error: 0,
         };
         // Predefined constants (values from php-src)
         interp.global_constants.insert("STR_PAD_LEFT".to_string(), Value::Int(0));
@@ -476,6 +501,15 @@ impl Interpreter {
         interp.global_constants.insert("PATHINFO_BASENAME".to_string(), Value::Int(2));
         interp.global_constants.insert("PATHINFO_EXTENSION".to_string(), Value::Int(4));
         interp.global_constants.insert("PATHINFO_FILENAME".to_string(), Value::Int(8));
+        // filter_var constants (minimal common set)
+        interp.global_constants.insert("FILTER_VALIDATE_INT".to_string(), Value::Int(257));
+        interp.global_constants.insert("FILTER_VALIDATE_BOOLEAN".to_string(), Value::Int(258));
+        interp.global_constants.insert("FILTER_VALIDATE_BOOL".to_string(), Value::Int(258));
+        interp.global_constants.insert("FILTER_VALIDATE_URL".to_string(), Value::Int(273));
+        interp.global_constants.insert("FILTER_VALIDATE_EMAIL".to_string(), Value::Int(274));
+        interp.global_constants.insert("FILTER_SANITIZE_EMAIL".to_string(), Value::Int(517));
+        interp.global_constants.insert("FILTER_SANITIZE_NUMBER_INT".to_string(), Value::Int(519));
+        interp.global_constants.insert("FILTER_DEFAULT".to_string(), Value::Int(516));
         interp.register_builtin_exceptions();
         interp
     }
@@ -549,11 +583,70 @@ impl Interpreter {
             },
         );
 
+        // Throwable hierarchy (minimal PHP-8-compatible base)
+        self.classes.insert(
+            "Throwable".to_string(),
+            ClassDef {
+                _name: "Throwable".to_string(),
+                parent: None,
+                interfaces: Vec::new(),
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                properties: Vec::new(),
+                methods: HashMap::new(),
+            },
+        );
+        self.classes.insert(
+            "Error".to_string(),
+            ClassDef {
+                _name: "Error".to_string(),
+                parent: Some("Throwable".to_string()),
+                interfaces: Vec::new(),
+                is_abstract: false,
+                is_final: false,
+                is_readonly: false,
+                properties: vec![
+                    PropertyDecl {
+                        name: "message".to_string(),
+                        visibility: Visibility::Public,
+                        is_static: false,
+                        is_readonly: false,
+                        type_hint: None,
+                        default: Some(Expr::Literal(Literal::String(String::new()))),
+                    },
+                    PropertyDecl {
+                        name: "code".to_string(),
+                        visibility: Visibility::Public,
+                        is_static: false,
+                        is_readonly: false,
+                        type_hint: None,
+                        default: Some(Expr::Literal(Literal::Int(0))),
+                    },
+                ],
+                methods: base_methods.clone(),
+            },
+        );
+        for sub in ["TypeError", "ArgumentCountError"] {
+            self.classes.insert(
+                sub.to_string(),
+                ClassDef {
+                    _name: sub.to_string(),
+                    parent: Some("Error".to_string()),
+                    is_abstract: false,
+                    is_final: false,
+                    is_readonly: false,
+                    interfaces: Vec::new(),
+                    properties: Vec::new(),
+                    methods: HashMap::new(),
+                },
+            );
+        }
         self.classes.insert(
             "Exception".to_string(),
             ClassDef {
                 _name: "Exception".to_string(),
-                parent: None,
+                parent: Some("Throwable".to_string()),
                 interfaces: Vec::new(),
                 is_abstract: false,
                 is_final: false,
@@ -1340,10 +1433,18 @@ impl Interpreter {
             }
             Expr::DynamicCall { callee, args } => {
                 let callable = self.eval_expr(callee)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    let params = match &callable {
+                        Value::UserFunction { params, .. } | Value::Closure { params, .. } => params.clone(),
+                        Value::ArrowFn { params, .. } => params.clone(),
+                        _ => { return self.throw_runtime_error("Named arguments not supported for this callable"); }
+                    };
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 self.invoke_callable(callable, eval_args)
             }
             Expr::Spread(inner) => self.eval_expr(inner),
@@ -1412,11 +1513,17 @@ impl Interpreter {
             }
             Expr::Call { callee, args } => self.eval_call(callee, args),
             Expr::New { class_name, args } => {
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
                 let class_name = self.resolve_class_name(class_name);
+                let eval_args = if Self::has_named_args(args) {
+                    let params = self.find_method_in_hierarchy(&class_name, "__construct")
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 self.instantiate_class(&class_name, eval_args)
             }
             Expr::AnonymousClass { parent, interfaces, properties, methods } => {
@@ -1493,58 +1600,12 @@ impl Interpreter {
             }
             Expr::MemberAccess { object, member } => {
                 let obj_val = self.eval_expr(object)?;
-                match obj_val {
-                    Value::Object(obj_rc) => {
-                        // __get magic: properti tak terdefinisi
-                        let (declared, has_get) = {
-                            let b = obj_rc.borrow();
-                            let declared = self
-                                .classes
-                                .get(&b.class_name)
-                                .map(|d| d.properties.iter().any(|p| p.name == *member))
-                                .unwrap_or(false);
-                            let has_get = self
-                                .find_method_in_hierarchy(&b.class_name, "__get")
-                                .is_some();
-                            (declared, has_get)
-                        };
-                        if !declared && has_get {
-                            return self.call_instance_method(
-                                Value::Object(obj_rc),
-                                "__get",
-                                vec![Value::String(member.clone())],
-                            );
-                        }
-                        let borrowed = obj_rc.borrow();
-                        let prop = borrowed
-                            .properties
-                            .get(member)
-                            .cloned()
-                            .unwrap_or(Value::Null);
-                        // stdClass (hasil cast `(object)`) tidak terdaftar sebagai class —
-                        // object-nya hidup, jadi baca properti tetap sah; cek visibilitas
-                        // hanya bila deklarasinya memang ada.
-                        if let Some(def) = self.classes.get(&borrowed.class_name)
-                            && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
-                        {
-                            self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
-                        }
-                        Ok(prop)
-                    }
-                    Value::EnumCase(ec) => match member.as_str() {
-                        "name" => Ok(Value::String(ec.case_name.clone())),
-                        "value" => Ok(ec
-                            .backed_value
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or(Value::Null)),
-                        _ => Err(format!(
-                            "[Runtime Error] Properti '{}::${}' tidak ada pada enum",
-                            ec.enum_name, member
-                        )),
-                    },
-                    _ => Err("[Runtime Error] Operator '->' hanya bisa dipakai pada object".to_string()),
-                }
+                self.eval_member_access(obj_val, member)
+            }
+            Expr::NullsafeMemberAccess { object, member } => {
+                let obj_val = self.eval_expr(object)?;
+                if matches!(obj_val, Value::Null) { return Ok(Value::Null); }
+                self.eval_member_access(obj_val, member)
             }
             Expr::MethodCall {
                 object,
@@ -1552,14 +1613,76 @@ impl Interpreter {
                 args,
             } => {
                 let obj_val = self.eval_expr(object)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    // resolve named args against method signature
+                    let class_name = match &obj_val { Value::Object(o)=>o.borrow().class_name.clone(), Value::EnumCase(ec)=>ec.enum_name.clone(), _=>"".to_string() };
+                    let params = self.find_method_in_hierarchy(&class_name, method)
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 if let Value::EnumCase(ref ec) = obj_val {
                     return self.call_enum_instance_method(ec, method, eval_args);
                 }
                 self.call_instance_method(obj_val, method, eval_args)
+            }
+            Expr::NullsafeMethodCall {
+                object,
+                method,
+                args,
+            } => {
+                let obj_val = self.eval_expr(object)?;
+                if matches!(obj_val, Value::Null) { return Ok(Value::Null); }
+                let eval_args = if Self::has_named_args(args) {
+                    let class_name = match &obj_val { Value::Object(o)=>o.borrow().class_name.clone(), Value::EnumCase(ec)=>ec.enum_name.clone(), _=>"".to_string() };
+                    let params = self.find_method_in_hierarchy(&class_name, method)
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
+                if let Value::EnumCase(ref ec) = obj_val {
+                    return self.call_enum_instance_method(ec, method, eval_args);
+                }
+                self.call_instance_method(obj_val, method, eval_args)
+            }
+            Expr::Throw(inner) => {
+                let exc = self.eval_expr(inner)?;
+                self.pending_exception = Some(exc);
+                Err("__RADR_THROW__".to_string())
+            }
+            Expr::ClosureFromFunction(name) => {
+                let resolved = self.resolve_function_name(name);
+                let real = if self.functions.contains_key(&resolved) { resolved }
+                    else if self.functions.contains_key(name) { name.clone() }
+                    else { resolved };
+                // builtin or user function: represent as string callable (same as PHP)
+                Ok(Value::String(real))
+            }
+            Expr::ClosureFromMethod { object, method } => {
+                let obj = self.eval_expr(object)?;
+                Ok(Value::Array({
+                    let mut a = RadrArray::new();
+                    a.push(obj);
+                    a.push(Value::String(method.clone()));
+                    a
+                }))
+            }
+            Expr::ClosureFromStatic { class_name, method } => {
+                let class_name = self.resolve_class_keyword(class_name)?;
+                Ok(Value::Array({
+                    let mut a = RadrArray::new();
+                    a.push(Value::String(class_name));
+                    a.push(Value::String(method.clone()));
+                    a
+                }))
             }
             Expr::StaticAccess { class_name, member } => {
                 let target_class = self.resolve_class_keyword(class_name)?;
@@ -1585,10 +1708,16 @@ impl Interpreter {
                 args,
             } => {
                 let target_class = self.resolve_class_keyword(class_name)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    self.push_args(a, &mut eval_args)?;
-                }
+                let eval_args = if Self::has_named_args(args) {
+                    let params = self.find_method_in_hierarchy(&target_class, method)
+                        .map(|(_,m)| m.params.clone())
+                        .unwrap_or_default();
+                    self.resolve_call_args(&params, args)?
+                } else {
+                    let mut v = Vec::with_capacity(args.len());
+                    for a in args { self.push_args(a, &mut v)?; }
+                    v
+                };
                 if self.enums.contains_key(&target_class) {
                     return self.call_enum_static_method(&target_class, method, eval_args);
                 }
@@ -1882,8 +2011,12 @@ impl Interpreter {
     }
 
     /// Evaluasi satu argumen; ekspansi `...$arr` menjadi argumen individual.
-    fn push_args(&mut self, arg_expr: &Expr, out: &mut Vec<Value>) -> Result<(), String> {
-        if let Expr::Spread(inner) = arg_expr {
+    fn push_args(&mut self, arg: &Arg, out: &mut Vec<Value>) -> Result<(), String> {
+        if arg.name.is_some() {
+            // named args are resolved in bind_params/eval_call_named; should not reach here
+            return self.throw_runtime_error("[Runtime Error] Named argument tidak didukung di konteks ini");
+        }
+        if let Expr::Spread(inner) = &arg.value {
             let val = self.eval_expr(inner)?;
             match val {
                 Value::Array(arr) => out.extend(arr.entries.into_iter().map(|(_, v)| v)),
@@ -1891,11 +2024,55 @@ impl Interpreter {
             }
             return Ok(());
         }
-        out.push(self.eval_expr(arg_expr)?);
+        out.push(self.eval_expr(&arg.value)?);
         Ok(())
     }
 
-    fn eval_call(&mut self, callee: &str, arg_exprs: &[Expr]) -> Result<Value, String> {
+    fn eval_arg_value(&mut self, arg: &Arg) -> Result<Value, String> {
+        if let Expr::Spread(_) = &arg.value {
+            return Err("[Runtime Error] Spread tidak valid di posisi ini".to_string());
+        }
+        self.eval_expr(&arg.value)
+    }
+
+    fn has_named_args(args: &[Arg]) -> bool {
+        args.iter().any(|a| a.name.is_some())
+    }
+
+    fn eval_call(&mut self, callee: &str, arg_exprs: &[Arg]) -> Result<Value, String> {
+        if Self::has_named_args(arg_exprs) {
+            let resolved = self.resolve_function_name(callee);
+            // builtin with named args not supported
+            let func_val_opt = self.functions.get(&resolved).cloned().or_else(|| self.functions.get(callee).cloned());
+            if let Some(func_val) = func_val_opt {
+                let params = match &func_val {
+                    Value::UserFunction { params, .. } => params.clone(),
+                    Value::Closure { params, .. } => params.clone(),
+                    Value::ArrowFn { params, .. } => params.clone(),
+                    _ => return self.throw_runtime_error(&format!("Named arguments not supported for callable '{}'", callee)),
+                };
+                let args = self.resolve_call_args(&params, arg_exprs)?;
+                self.function_stack.push(resolved.clone());
+                let r = self.invoke_callable(func_val, args);
+                self.function_stack.pop();
+                return r;
+            }
+            // could be variable callable
+            if let Ok(v) = self.get_var(callee) {
+                let params = match &v {
+                    Value::UserFunction { params, .. } => params.clone(),
+                    Value::Closure { params, .. } => params.clone(),
+                    Value::ArrowFn { params, .. } => params.clone(),
+                    _ => return self.throw_runtime_error(&format!("Named arguments not supported for callable '{}'", callee)),
+                };
+                let args = self.resolve_call_args(&params, arg_exprs)?;
+                self.function_stack.push(callee.to_string());
+                let r = self.invoke_callable(v, args);
+                self.function_stack.pop();
+                return r;
+            }
+            return self.throw_runtime_error(&format!("Named arguments not supported for builtin/function '{}'", callee));
+        }
         let mut args = Vec::with_capacity(arg_exprs.len());
         for arg_expr in arg_exprs {
             self.push_args(arg_expr, &mut args)?;
@@ -1904,7 +2081,7 @@ impl Interpreter {
         if let Some(res) = self.call_builtin(callee, &mut args)? {
             // by-ref write-back: parse_str($str, $arr) writes the result array
             if callee == "parse_str"
-                && let Some(Expr::Variable(vname)) = arg_exprs.get(1)
+                && let Some(Arg { name: None, value: Expr::Variable(vname) }) = arg_exprs.get(1)
             {
                 self.set_var(vname, res.clone());
             }
@@ -1914,13 +2091,13 @@ impl Interpreter {
                 "array_push" | "array_pop" | "array_shift" | "array_unshift"
                     | "sort" | "rsort" | "asort" | "ksort" | "usort"
                     | "array_splice"
-            ) && let Some(Expr::Variable(vname)) = arg_exprs.first()
+            ) && let Some(Arg { name: None, value: Expr::Variable(vname) }) = arg_exprs.first()
             {
                 self.set_var(vname, args[0].clone());
             }
             // by-ref write-back: preg_match / preg_match_all matches arg
             if matches!(callee, "preg_match" | "preg_match_all")
-                && let Some(Expr::Variable(vname)) = arg_exprs.get(2)
+                && let Some(Arg { name: None, value: Expr::Variable(vname) }) = arg_exprs.get(2)
             {
                 self.set_var(vname, args[2].clone());
             }
@@ -2069,9 +2246,10 @@ impl Interpreter {
                     .first()
                     .ok_or("[Runtime Error] json_encode() butuh minimal 1 argumen")?;
                 let json_val = Self::radr_to_json(val);
-                let out = serde_json::to_string(&json_val)
-                    .map_err(|e| format!("[JSON Error] Gagal encode JSON: {}", e))?;
-                Ok(Some(Value::String(out)))
+                match serde_json::to_string(&json_val) {
+                    Ok(out) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Value::String(out))) }
+                    Err(e) => { self.last_json_error = 5; self.last_json_error_msg = e.to_string(); Ok(Some(Value::Bool(false))) }
+                }
             }
             "json_decode" => {
                 let raw = args
@@ -2079,8 +2257,8 @@ impl Interpreter {
                     .ok_or("[Runtime Error] json_decode() butuh minimal 1 argumen")?
                     .to_radr_string();
                 match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(parsed) => Ok(Some(Self::json_to_radr(parsed))),
-                    Err(_) => Ok(Some(Value::Null)),
+                    Ok(parsed) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Self::json_to_radr(parsed))) }
+                    Err(e) => { self.last_json_error = 4; self.last_json_error_msg = e.to_string(); Ok(Some(Value::Null)) }
                 }
             }
             "json_validate" => {
@@ -2088,9 +2266,13 @@ impl Interpreter {
                     .first()
                     .ok_or("[Runtime Error] json_validate() butuh 1 argumen")?
                     .to_radr_string();
-                let is_valid = serde_json::from_str::<serde_json::Value>(&raw).is_ok();
-                Ok(Some(Value::Bool(is_valid)))
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(_) => { self.last_json_error = 0; self.last_json_error_msg = "No error".to_string(); Ok(Some(Value::Bool(true))) }
+                    Err(e) => { self.last_json_error = 4; self.last_json_error_msg = e.to_string(); Ok(Some(Value::Bool(false))) }
+                }
             }
+            "json_last_error" => Ok(Some(Value::Int(self.last_json_error))),
+            "json_last_error_msg" => Ok(Some(Value::String(self.last_json_error_msg.clone()))),
 
             // --- Array & PHP 8.1 - 8.5 Helpers ---
             "count" => {
@@ -2155,6 +2337,72 @@ impl Interpreter {
                     }
                     _ => Err("[Runtime Error] array_keys() hanya menerima array".to_string()),
                 }
+            }
+            "array_key_first" => {
+                let arr = args.first().ok_or("[Runtime Error] array_key_first() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(match a.entries.first() {
+                        Some((ArrayKey::Int(i), _)) => Value::Int(*i),
+                        Some((ArrayKey::Str(s), _)) => Value::String(s.clone()),
+                        None => Value::Null,
+                    })),
+                    _ => Err("[Runtime Error] array_key_first() hanya menerima array".to_string()),
+                }
+            }
+            "array_key_last" => {
+                let arr = args.first().ok_or("[Runtime Error] array_key_last() butuh 1 argumen")?;
+                match arr {
+                    Value::Array(a) => Ok(Some(match a.entries.last() {
+                        Some((ArrayKey::Int(i), _)) => Value::Int(*i),
+                        Some((ArrayKey::Str(s), _)) => Value::String(s.clone()),
+                        None => Value::Null,
+                    })),
+                    _ => Err("[Runtime Error] array_key_last() hanya menerima array".to_string()),
+                }
+            }
+            "array_walk" => {
+                if args.len() < 2 { return Err("[Runtime Error] array_walk() butuh 2 argumen ($array, $callback)".to_string()); }
+                let arr = match &args[0] { Value::Array(a)=>a.clone(), _=>return Err("[Runtime Error] Argumen ke-1 array_walk() harus array".to_string()) };
+                let cb = args[1].clone();
+                let userdata = args.get(2).cloned();
+                for (k, v) in arr.entries {
+                    let key_val = match k { ArrayKey::Int(i)=>Value::Int(i), ArrayKey::Str(s)=>Value::String(s) };
+                    let mut call_args = vec![v, key_val];
+                    if let Some(ref u) = userdata { call_args.push(u.clone()); }
+                    self.invoke_callable(cb.clone(), call_args)?;
+                }
+                Ok(Some(Value::Bool(true)))
+            }
+            "array_replace" => {
+                if args.is_empty() { return Err("[Runtime Error] array_replace() butuh minimal 1 argumen".to_string()); }
+                let mut base = match &args[0] { Value::Array(a)=>a.clone(), _=>return Err("[Runtime Error] Argumen ke-1 array_replace() harus array".to_string()) };
+                for arg in args.iter().skip(1) {
+                    match arg {
+                        Value::Array(a) => { for (k,v) in &a.entries { base.set(k.clone(), v.clone()); } }
+                        _ => return Err("[Runtime Error] array_replace() argumen harus array".to_string()),
+                    }
+                }
+                Ok(Some(Value::Array(base)))
+            }
+            "range" => {
+                if args.len() < 2 { return Err("[Runtime Error] range() butuh 2 argumen ($start, $end)".to_string()); }
+                let step = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1).abs();
+                if step == 0 { return Err("[Runtime Error] range(): step must not be 0".to_string()); }
+                // char range
+                let char_mode = matches!((&args[0], &args[1]), (Value::String(a), Value::String(b)) if a.chars().count()==1 && b.chars().count()==1 && a.chars().next().unwrap().is_ascii_alphabetic() && b.chars().next().unwrap().is_ascii_alphabetic());
+                let mut out = RadrArray::new();
+                if char_mode {
+                    let s = args[0].to_radr_string().chars().next().unwrap() as i64;
+                    let e = args[1].to_radr_string().chars().next().unwrap() as i64;
+                    if s <= e { let mut i=s; while i<=e { out.push(Value::String(((i as u8) as char).to_string())); i+=step; } }
+                    else { let mut i=s; while i>=e { out.push(Value::String(((i as u8) as char).to_string())); i-=step; } }
+                } else {
+                    let start = args[0].to_radr_string().parse::<i64>().unwrap_or(0);
+                    let end = args[1].to_radr_string().parse::<i64>().unwrap_or(0);
+                    if start <= end { let mut i=start; while i<=end { out.push(Value::Int(i)); i+=step; } }
+                    else { let mut i=start; while i>=end { out.push(Value::Int(i)); i-=step; } }
+                }
+                Ok(Some(Value::Array(out)))
             }
             "array_values" => {
                 let arr = args
@@ -2281,8 +2529,9 @@ impl Interpreter {
 
             // --- String Helpers ---
             "strlen" => {
-                let val = args.first().ok_or("[Runtime Error] strlen() butuh 1 argumen")?;
-                Ok(Some(Value::Int(val.to_radr_string().chars().count() as i64)))
+                let v = args.first().ok_or("[Runtime Error] strlen() butuh 1 argumen")?;
+                let n = match v { Value::Bytes(b) => b.len(), other => other.to_radr_string().chars().count() };
+                Ok(Some(Value::Int(n as i64)))
             }
             "strtoupper" => {
                 let val = args.first().ok_or("[Runtime Error] strtoupper() butuh 1 argumen")?;
@@ -2291,6 +2540,122 @@ impl Interpreter {
             "strtolower" => {
                 let val = args.first().ok_or("[Runtime Error] strtolower() butuh 1 argumen")?;
                 Ok(Some(Value::String(val.to_radr_string().to_lowercase())))
+            }
+            "ucfirst" => {
+                let s = args.first().ok_or("[Runtime Error] ucfirst() butuh 1 argumen")?.to_radr_string();
+                let mut chars = s.chars();
+                let out = match chars.next() { Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(), None => String::new() };
+                Ok(Some(Value::String(out)))
+            }
+            "lcfirst" => {
+                let s = args.first().ok_or("[Runtime Error] lcfirst() butuh 1 argumen")?.to_radr_string();
+                let mut chars = s.chars();
+                let out = match chars.next() { Some(c) => c.to_lowercase().collect::<String>() + chars.as_str(), None => String::new() };
+                Ok(Some(Value::String(out)))
+            }
+            "ucwords" => {
+                let s = args.first().ok_or("[Runtime Error] ucwords() butuh 1 argumen")?.to_radr_string();
+                let mut out = String::with_capacity(s.len());
+                let mut cap = true;
+                for c in s.chars() {
+                    if c.is_whitespace() { cap = true; out.push(c); }
+                    else if cap { out.extend(c.to_uppercase()); cap = false; }
+                    else { out.push(c); }
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "strrev" => {
+                let s = args.first().ok_or("[Runtime Error] strrev() butuh 1 argumen")?.to_radr_string();
+                Ok(Some(Value::String(s.chars().rev().collect())))
+            }
+            "str_split" => {
+                let s = args.first().ok_or("[Runtime Error] str_split() butuh 1 argumen")?.to_radr_string();
+                let len = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i), _=>None }).unwrap_or(1);
+                if len < 1 { return Err("[Runtime Error] str_split() panjang harus >= 1".to_string()); }
+                let chars: Vec<char> = s.chars().collect();
+                let mut out = RadrArray::new();
+                for chunk in chars.chunks(len as usize) {
+                    out.push(Value::String(chunk.iter().collect()));
+                }
+                Ok(Some(Value::Array(out)))
+            }
+            "str_shuffle" => {
+                let s = args.first().ok_or("[Runtime Error] str_shuffle() butuh 1 argumen")?.to_radr_string();
+                let mut chars: Vec<char> = s.chars().collect();
+                // Fisher-Yates with simple LCG seeded from time
+                let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+                let mut i = chars.len();
+                while i > 1 {
+                    i -= 1;
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let j = ((seed >> 33) as usize) % (i + 1);
+                    chars.swap(i, j);
+                }
+                Ok(Some(Value::String(chars.into_iter().collect())))
+            }
+            "chunk_split" => {
+                let s = args.first().ok_or("[Runtime Error] chunk_split() butuh 1 argumen")?.to_radr_string();
+                let len = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i as usize), _=>None }).unwrap_or(76).max(1);
+                let end = args.get(2).map(|v| v.to_radr_string()).unwrap_or_else(|| "\r\n".to_string());
+                let chars: Vec<char> = s.chars().collect();
+                let mut out = String::new();
+                for (i, c) in chars.iter().enumerate() {
+                    out.push(*c);
+                    if (i + 1) % len == 0 { out.push_str(&end); }
+                }
+                if !chars.is_empty() && !chars.len().is_multiple_of(len) { out.push_str(&end); }
+                if chars.is_empty() { /* PHP returns "" */ }
+                Ok(Some(Value::String(out)))
+            }
+            "wordwrap" => {
+                let s = args.first().ok_or("[Runtime Error] wordwrap() butuh 1 argumen")?.to_radr_string();
+                let width = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i as usize), _=>None }).unwrap_or(75).max(1);
+                let brk = args.get(2).map(|v| v.to_radr_string()).unwrap_or_else(|| "\n".to_string());
+                let cut = args.get(3).map(|v| v.is_truthy()).unwrap_or(false);
+                let mut out = String::new();
+                let mut line_len = 0usize;
+                for word in s.split(' ') {
+                    let wlen = word.chars().count();
+                    if line_len == 0 {
+                        if cut && wlen > width {
+                            let chars: Vec<char> = word.chars().collect();
+                            let mut i = 0;
+                            while i < chars.len() {
+                                let end = (i + width).min(chars.len());
+                                out.extend(&chars[i..end]);
+                                i = end;
+                                if i < chars.len() { out.push_str(&brk); }
+                            }
+                            line_len = wlen % width;
+                            if line_len == 0 && wlen > 0 { line_len = width; }
+                        } else {
+                            out.push_str(word);
+                            line_len = wlen;
+                        }
+                    } else if line_len + 1 + wlen > width {
+                        out.push_str(&brk);
+                        if cut && wlen > width {
+                            let chars: Vec<char> = word.chars().collect();
+                            let mut i = 0;
+                            while i < chars.len() {
+                                let end = (i + width).min(chars.len());
+                                out.extend(&chars[i..end]);
+                                i = end;
+                                if i < chars.len() { out.push_str(&brk); }
+                            }
+                            line_len = wlen % width;
+                            if line_len == 0 && wlen > 0 { line_len = width; }
+                        } else {
+                            out.push_str(word);
+                            line_len = wlen;
+                        }
+                    } else {
+                        out.push(' ');
+                        out.push_str(word);
+                        line_len += 1 + wlen;
+                    }
+                }
+                Ok(Some(Value::String(out)))
             }
             "trim" => {
                 let val = args.first().ok_or("[Runtime Error] trim() butuh 1 argumen")?;
@@ -3249,16 +3614,18 @@ impl Interpreter {
             "session_start" => {
                 if self.session_started { return Ok(Some(Value::Bool(true))); }
                 if self.session_id.is_none() {
-                    let id = format!("{:x}", Self::rand_u64());
-                    self.session_id = Some(id.clone());
+                    self.session_id = Some(Self::new_session_id());
                 }
                 self.session_started = true;
+                self.session_destroyed = false;
                 Ok(Some(Value::Bool(true)))
             }
             "session_destroy" => {
                 if let Some(ref id) = self.session_id { self.session_data.remove(id); }
                 self.session_started = false;
-                self.session_id = None;
+                self.session_destroyed = true;
+                self.set_var("_SESSION", Value::Array(RadrArray::new()));
+                // session_id tetap diisi agar server bisa hapus file cookie-id ini.
                 Ok(Some(Value::Bool(true)))
             }
             "session_id" => {
@@ -3273,26 +3640,59 @@ impl Interpreter {
                     Ok(Some(Value::String(new_id)))
                 }
             }
+            "session_regenerate_id" => {
+                let delete_old = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+                let old = self.session_id.clone();
+                let new_id = Self::new_session_id();
+                if delete_old {
+                    if let Some(ref old_id) = old {
+                        self.session_data.remove(old_id);
+                    }
+                } else if let Some(old_id) = old.clone()
+                    && let Some(data) = self.session_data.remove(&old_id) {
+                        self.session_data.insert(new_id.clone(), data);
+                    }
+                self.session_id = Some(new_id);
+                self.session_started = true;
+                self.session_destroyed = false;
+                // tell server to rotate cookie/file; carried via response header marker
+                self.response_headers.push(("X-RSHP-Session-Regenerate".to_string(), if delete_old { "1".to_string() } else { "0".to_string() }));
+                Ok(Some(Value::Bool(true)))
+            }
             "setcookie" => {
-                // ponytail: records Set-Cookie header only; no client-side cookie jar.
+                // Minimal options support: name, value, expires, path, domain, secure, httponly, samesite.
                 let name = args.first().ok_or("[Runtime Error] setcookie() butuh nama cookie")?.to_radr_string();
                 let val = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
-                self.response_headers.push(("Set-Cookie".to_string(), format!("{}={}", name, val)));
+                let mut cookie = format!("{}={}", name, val);
+                if let Some(expires) = args.get(2).and_then(|v| match v { Value::Int(i)=>Some(*i), _=>None })
+                    && expires > 0 {
+                    let max_age = (expires - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64).max(0);
+                    cookie.push_str(&format!("; Max-Age={}", max_age));
+                }
+                if let Some(path) = args.get(3).map(|v| v.to_radr_string())
+                    && !path.is_empty() { cookie.push_str(&format!("; Path={}", path)); }
+                if let Some(domain) = args.get(4).map(|v| v.to_radr_string())
+                    && !domain.is_empty() { cookie.push_str(&format!("; Domain={}", domain)); }
+                if args.get(5).map(|v| v.is_truthy()).unwrap_or(false) { cookie.push_str("; Secure"); }
+                if args.get(6).map(|v| v.is_truthy()).unwrap_or(false) { cookie.push_str("; HttpOnly"); }
+                if let Some(ss) = args.get(7).map(|v| v.to_radr_string())
+                    && !ss.is_empty() { cookie.push_str(&format!("; SameSite={}", ss)); }
+                self.response_headers.push(("Set-Cookie".to_string(), cookie));
                 Ok(Some(Value::Bool(true)))
             }
 
             // --- Phase 2: URL/Env/System/Debug ---
             // --- Phase 2: Hash/Crypto ---
-            "md5" => { let s=args.first().ok_or("[Runtime Error] md5() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(format!("{:x}", md5::compute(s.as_bytes()))))) }
-            "sha1" => { let s=args.first().ok_or("[Runtime Error] sha1() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(format!("{:x}", sha1::Sha1::digest(s.as_bytes()))))) }
+            "md5" => { let v=args.first().ok_or("[Runtime Error] md5() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; Ok(Some(Value::String(format!("{:x}", md5::compute(bytes))))) }
+            "sha1" => { let v=args.first().ok_or("[Runtime Error] sha1() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; Ok(Some(Value::String(format!("{:x}", sha1::Sha1::digest(bytes))))) }
             "hash" => {
                 let algo=args.first().ok_or("[Runtime Error] hash() butuh 2 argumen")?.to_radr_string();
-                let data=args.get(1).ok_or("[Runtime Error] hash() butuh 2 argumen")?.to_radr_string();
+                let data_bytes = match args.get(1).ok_or("[Runtime Error] hash() butuh 2 argumen")? { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() };
                 let hex = match algo.as_str() {
-                    "md5" => format!("{:x}", md5::compute(data.as_bytes())),
-                    "sha1" => format!("{:x}", sha1::Sha1::digest(data.as_bytes())),
-                    "sha256" => format!("{:x}", sha2::Sha256::digest(data.as_bytes())),
-                    "sha512" => format!("{:x}", sha2::Sha256::digest(data.as_bytes())),
+                    "md5" => format!("{:x}", md5::compute(&data_bytes)),
+                    "sha1" => format!("{:x}", sha1::Sha1::digest(&data_bytes)),
+                    "sha256" => format!("{:x}", sha2::Sha256::digest(&data_bytes)),
+                    "sha512" => format!("{:x}", sha2::Sha512::digest(&data_bytes)),
                     _ => return Err(format!("[Runtime Error] hash(): algoritma '{}' tidak didukung", algo)),
                 };
                 Ok(Some(Value::String(hex)))
@@ -3317,7 +3717,7 @@ impl Interpreter {
             "preg_match" => {
                 let pat = args.first().ok_or("[Runtime Error] preg_match() butuh pattern")?.to_radr_string();
                 let subject = args.get(1).ok_or("[Runtime Error] preg_match() butuh subject")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 let found = re.captures(&subject);
                 if let Some(ref caps) = found && args.len() >= 3 {
                     let mut arr = RadrArray::new();
@@ -3341,7 +3741,7 @@ impl Interpreter {
             "preg_match_all" => {
                 let pat = args.first().ok_or("[Runtime Error] preg_match_all() butuh pattern")?.to_radr_string();
                 let subject = args.get(1).ok_or("[Runtime Error] preg_match_all() butuh subject")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 let mut full = RadrArray::new();
                 let mut count: i64 = 0;
                 for caps in re.captures_iter(&subject) {
@@ -3355,7 +3755,7 @@ impl Interpreter {
                 let pat = args.first().ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
                 let repl = args.get(1).ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
                 let subject = args.get(2).ok_or("[Runtime Error] preg_replace() butuh 3 argumen")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 // ponytail: $1/$0 backrefs not translated; literal replacement
                 let out = re.replace_all(&subject, repl.as_str()).into_owned();
                 Ok(Some(Value::String(out)))
@@ -3363,11 +3763,24 @@ impl Interpreter {
             "preg_split" => {
                 let pat = args.first().ok_or("[Runtime Error] preg_split() butuh 2 argumen")?.to_radr_string();
                 let subject = args.get(1).ok_or("[Runtime Error] preg_split() butuh 2 argumen")?.to_radr_string();
-                let re = Self::php_regex(&pat)?;
+                let re = self.php_regex(&pat)?;
                 let mut out = RadrArray::new();
                 for part in re.split(&subject) { out.push(Value::String(part.to_string())); }
                 Ok(Some(Value::Array(out)))
             }
+            "preg_quote" => {
+                let s = args.first().ok_or("[Runtime Error] preg_quote() butuh 1 argumen")?.to_radr_string();
+                let delim = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let mut out = String::with_capacity(s.len());
+                for c in s.chars() {
+                    if matches!(c, '.'|'\\'|'+'|'*'|'?'|'['|'^'|']'|'$'|'('|')'|'{'|'}'|'='|'!'|'<'|'>'|'|'|':'|'-'|'#') || (!delim.is_empty() && delim.starts_with(c)) {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                Ok(Some(Value::String(out)))
+            }
+            "preg_last_error" => Ok(Some(Value::Int(self.last_preg_error))),
 
             // --- Phase 2: Filesystem/Path/IO ---
             "file_get_contents" => {
@@ -3491,6 +3904,86 @@ impl Interpreter {
                 }
                 Ok(Some(Value::Array(out)))
             }
+            "filter_var" => {
+                let v = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let filter = args.get(1).and_then(|v| match v { Value::Int(i)=>Some(*i), Value::String(s)=>s.parse().ok(), _=>None }).unwrap_or(0);
+                // PHP filter IDs (common): 258=VALIDATE_INT, 274=VALIDATE_EMAIL, 273=VALIDATE_URL, 258? actually 257=INT, 274=EMAIL, 277=URL, 258=BOOLEAN
+                let ok = match filter {
+                    257 => v.trim().parse::<i64>().is_ok(), // FILTER_VALIDATE_INT
+                    258 => matches!(v.trim().to_lowercase().as_str(), "1"|"true"|"yes"|"on"|"0"|"false"|"no"|"off"|""), // FILTER_VALIDATE_BOOL (loose)
+                    274 => { // FILTER_VALIDATE_EMAIL (simple)
+                        let parts: Vec<&str> = v.split('@').collect();
+                        parts.len()==2 && !parts[0].is_empty() && parts[1].contains('.') && !parts[1].starts_with('.') && !parts[1].ends_with('.')
+                    }
+                    273 => v.starts_with("http://") || v.starts_with("https://") || v.contains("://"), // FILTER_VALIDATE_URL (simple)
+                    513 => { // FILTER_SANITIZE_EMAIL
+                        let s: String = v.chars().filter(|c| c.is_ascii_alphanumeric() || "@._-+!#$%&'*+/=?^`{|}~".contains(*c)).collect();
+                        return Ok(Some(Value::String(s)));
+                    }
+                    515 => { // FILTER_SANITIZE_NUMBER_INT
+                        let s: String = v.chars().filter(|c| c.is_ascii_digit() || *c=='+' || *c=='-').collect();
+                        return Ok(Some(Value::String(s)));
+                    }
+                    516 | 0 => return Ok(Some(Value::String(v))), // default / sanitize string-ish
+                    _ => return Ok(Some(Value::String(v))),
+                };
+                if ok {
+                    // for validate_int return int
+                    if filter == 257 { return Ok(Some(Value::Int(v.trim().parse::<i64>().unwrap_or(0)))); }
+                    if filter == 258 { return Ok(Some(Value::Bool(matches!(v.trim().to_lowercase().as_str(), "1"|"true"|"yes"|"on")))); }
+                    Ok(Some(Value::String(v)))
+                } else {
+                    Ok(Some(Value::Bool(false)))
+                }
+            }
+            "parse_ini_string" => {
+                let ini = args.first().ok_or("[Runtime Error] parse_ini_string() butuh 1 argumen")?.to_radr_string();
+                let mut arr = RadrArray::new();
+                let mut section: Option<String> = None;
+                for raw in ini.lines() {
+                    let mut line = raw.trim();
+                    if line.is_empty() || line.starts_with(';') || line.starts_with('#') { continue; }
+                    // strip inline comment when unquoted
+                    if !line.starts_with('[') {
+                        let mut in_q = false;
+                        let mut qch = '"';
+                        let mut cut = line.len();
+                        for (i,c) in line.char_indices() {
+                            if (c == '"' || c == '\'') && (!in_q || c == qch) { in_q = !in_q; qch = c; }
+                            if !in_q && (c == ';' || c == '#') { cut = i; break; }
+                        }
+                        line = line[..cut].trim();
+                    }
+                    if line.is_empty() { continue; }
+                    if line.starts_with('[') && line.ends_with(']') {
+                        section = Some(line[1..line.len()-1].trim().to_string());
+                        arr.set(ArrayKey::Str(section.clone().unwrap()), Value::Array(RadrArray::new()));
+                        continue;
+                    }
+                    if let Some((k,v)) = line.split_once('=') {
+                        let key_raw = k.trim().to_string();
+                        let val_raw = v.trim();
+                        let val = if (val_raw.starts_with('"') && val_raw.ends_with('"')) || (val_raw.starts_with('\'') && val_raw.ends_with('\'')) {
+                            val_raw[1..val_raw.len()-1].to_string()
+                        } else { val_raw.to_string() };
+                        let value = if val.eq_ignore_ascii_case("true") { Value::Bool(true) } else if val.eq_ignore_ascii_case("false") { Value::Bool(false) } else if let Ok(i)=val.parse::<i64>() { Value::Int(i) } else { Value::String(val) };
+                        let is_array = key_raw.ends_with("[]");
+                        let key = if is_array { key_raw[..key_raw.len()-2].to_string() } else { key_raw };
+                        let target: &mut RadrArray = if let Some(sec) = &section {
+                            if let Some((_, Value::Array(sec_arr))) = arr.entries.iter_mut().find(|(kk,_)| matches!(kk, ArrayKey::Str(s) if s==sec)) { sec_arr } else { &mut arr }
+                        } else { &mut arr };
+                        if is_array {
+                            // append
+                            let mut existing = match target.get(&ArrayKey::Str(key.clone())) { Some(Value::Array(a)) => a.clone(), _ => RadrArray::new() };
+                            existing.push(value);
+                            target.set(ArrayKey::Str(key), Value::Array(existing));
+                        } else {
+                            target.set(ArrayKey::Str(key), value);
+                        }
+                    }
+                }
+                Ok(Some(Value::Array(arr)))
+            }
             "getenv" => {
                 let name = args.first().map(|v| v.to_radr_string());
                 match name {
@@ -3598,11 +4091,11 @@ impl Interpreter {
             "sqrt" => { let v=args.first().ok_or("[Runtime Error] sqrt() butuh 1 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0); Ok(Some(Value::Float(v.sqrt()))) }
 
             // --- Phase 2: Encoding ---
-            "base64_encode" => { let s=args.first().ok_or("[Runtime Error] base64_encode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(base64_encode_bytes(s.as_bytes())))) }
-            "base64_decode" => { let s=args.first().ok_or("[Runtime Error] base64_decode() butuh 1 argumen")?.to_radr_string(); match base64_decode_bytes(&s) { Some(b)=>Ok(Some(Value::String(String::from_utf8_lossy(&b).into_owned()))), None=>Ok(Some(Value::Bool(false))) } }
+            "base64_encode" => { let v=args.first().ok_or("[Runtime Error] base64_encode() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; Ok(Some(Value::String(base64_encode_bytes(&bytes)))) }
+            "base64_decode" => { let s=args.first().ok_or("[Runtime Error] base64_decode() butuh 1 argumen")?.to_radr_string(); match base64_decode_bytes(&s) { Some(b)=>Ok(Some(Value::Bytes(b))), None=>Ok(Some(Value::Bool(false))) } }
             "urlencode" => { let s=args.first().ok_or("[Runtime Error] urlencode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(url_encode_component(&s)))) }
             "urldecode" => { let s=args.first().ok_or("[Runtime Error] urldecode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(url_decode_component(&s)))) }
-            "bin2hex" => { let s=args.first().ok_or("[Runtime Error] bin2hex() butuh 1 argumen")?.to_radr_string(); let mut o=String::new(); for b in s.as_bytes(){ o.push_str(&format!("{:02x}", b)); } Ok(Some(Value::String(o))) }
+            "bin2hex" => { let v=args.first().ok_or("[Runtime Error] bin2hex() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; let mut o=String::new(); for b in bytes { o.push_str(&format!("{:02x}", b)); } Ok(Some(Value::String(o))) }
             "uniqid" => {
                 let prefix=args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -3612,10 +4105,12 @@ impl Interpreter {
             "random_bytes" => {
                 let len=args.first().ok_or("[Runtime Error] random_bytes() butuh 1 argumen")?.to_radr_string().parse::<usize>().unwrap_or(0);
                 let mut bytes=vec![0u8; len];
-                // ponytail: non-crypto PRNG from time+pid; upgrade to getrandom/os rng when needed.
-                let mut seed=Self::rand_u64();
-                for b in bytes.iter_mut() { seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17; *b = (seed & 0xff) as u8; }
-                Ok(Some(Value::String(String::from_utf8_lossy(&bytes).into_owned())))
+                if getrandom::getrandom(&mut bytes).is_err() {
+                    let mut seed=Self::rand_u64();
+                    for b in bytes.iter_mut() { seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17; *b = (seed & 0xff) as u8; }
+                }
+                // Return binary-safe bytes.
+                Ok(Some(Value::Bytes(bytes)))
             }
 
             // --- SQLite Database Functions ---
@@ -3719,6 +4214,27 @@ impl Interpreter {
                 Ok(Some(Value::Int(conn.last_insert_rowid())))
             }
             // --- Filesystem & Output ---
+            "is_uploaded_file" => {
+                let p = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let rp = std::path::PathBuf::from(&p);
+                let name_ok = rp.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rshp_upload_"));
+                let dir_ok = rp.parent().is_some_and(|d| d == std::env::temp_dir());
+                Ok(Some(Value::Bool(rp.is_file() && name_ok && dir_ok)))
+            }
+            "move_uploaded_file" => {
+                let from = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
+                let from_p = std::path::PathBuf::from(&from);
+                let name_ok = from_p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rshp_upload_"));
+                let dir_ok = from_p.parent().is_some_and(|d| d == std::env::temp_dir());
+                if !from_p.is_file() || !name_ok || !dir_ok { return Ok(Some(Value::Bool(false))); }
+                let rp_to = self.resolve_relative_path(&to);
+                if let Some(parent) = rp_to.parent() { let _ = std::fs::create_dir_all(parent); }
+                match std::fs::rename(&from_p, &rp_to).or_else(|_| { std::fs::copy(&from_p, &rp_to).map(|_| { let _ = std::fs::remove_file(&from_p); }) }) {
+                    Ok(_) => Ok(Some(Value::Bool(true))),
+                    Err(_) => Ok(Some(Value::Bool(false))),
+                }
+            }
             "file_exists" => {
                 let path = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let resolved = self.resolve_relative_path(&path);
@@ -3769,9 +4285,73 @@ impl Interpreter {
                 };
                 Ok(Some(Value::Bool(res)))
             }
-            "is_string" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::String(_)))))),
+            "is_string" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::String(_) | Value::Bytes(_)))))),
             "is_array" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::Array(_)))))),
             "is_object" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::Object(_)))))),
+            "gettype" => {
+                let t = match args.first().unwrap_or(&Value::Null) {
+                    Value::Int(_) => "integer",
+                    Value::Float(_) => "double",
+                    Value::String(_) | Value::Bytes(_) => "string",
+                    Value::Bool(_) => "boolean",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                    Value::Null => "NULL",
+                    Value::UserFunction{..} | Value::Closure{..} | Value::ArrowFn{..} => "object",
+                    Value::EnumCase(_) => "object",
+                    Value::DbConn(_) => "resource",
+                };
+                Ok(Some(Value::String(t.to_string())))
+            }
+            "intval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                let base = args.get(1).and_then(|x| match x { Value::Int(i)=>Some(*i as i32), _=>None }).unwrap_or(10);
+                let n = match v {
+                    Value::Int(i) => *i,
+                    Value::Float(f) => *f as i64,
+                    Value::Bool(b) => if *b { 1 } else { 0 },
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if base == 10 {
+                            // PHP-like: parse leading numeric portion
+                            let mut end = 0usize;
+                            let mut seen_digit = false;
+                            for (i,c) in t.char_indices() {
+                                if (c == '+' || c == '-') && i == 0 { end = i+1; continue; }
+                                if c.is_ascii_digit() { seen_digit = true; end = i+1; continue; }
+                                break;
+                            }
+                            if !seen_digit { 0 } else { t[..end].parse::<i64>().unwrap_or(0) }
+                        } else {
+                            i64::from_str_radix(t.trim_start_matches(['+', '-']), base as u32).unwrap_or(0)
+                                * if t.starts_with('-') { -1 } else { 1 }
+                        }
+                    }
+                    Value::Array(a) => if a.entries.is_empty() { 0 } else { 1 },
+                    Value::Null => 0,
+                    _ => 1,
+                };
+                Ok(Some(Value::Int(n)))
+            }
+            "floatval" | "doubleval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                let n = match v {
+                    Value::Float(f) => *f,
+                    Value::Int(i) => *i as f64,
+                    Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+                    Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                Ok(Some(Value::Float(n)))
+            }
+            "strval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                Ok(Some(Value::String(v.to_radr_string())))
+            }
+            "boolval" => {
+                let v = args.first().unwrap_or(&Value::Null);
+                Ok(Some(Value::Bool(v.is_truthy())))
+            }
             "is_callable" => {
                 let res = match args.first() {
                     Some(Value::UserFunction { .. }) | Some(Value::ArrowFn { .. }) => true,
@@ -3837,7 +4417,7 @@ impl Interpreter {
                     "parse_url", "getenv", "putenv", "error_reporting", "version_compare", "phpversion",
                     "print_r", "var_dump", "var_export",
                     "preg_match", "preg_match_all", "preg_replace", "preg_split",
-                    "session_start", "session_destroy", "session_id", "setcookie",
+                    "session_start", "session_destroy", "session_id", "session_regenerate_id", "setcookie",
                     "json_encode", "json_decode", "json_validate",
                     "header", "http_response_code", "db_connect", "db_exec", "db_query", "db_last_insert_id",
                     "file_exists", "is_file", "is_dir", "readfile",
@@ -4119,6 +4699,61 @@ impl Interpreter {
             }
         }
         name.to_string()
+    }
+
+    fn eval_member_access(&mut self, obj_val: Value, member: &str) -> Result<Value, String> {
+        match obj_val {
+            Value::Object(obj_rc) => {
+                // __get magic: properti tak terdefinisi
+                let (declared, has_get) = {
+                    let b = obj_rc.borrow();
+                    let declared = self
+                        .classes
+                        .get(&b.class_name)
+                        .map(|d| d.properties.iter().any(|p| p.name == *member))
+                        .unwrap_or(false);
+                    let has_get = self
+                        .find_method_in_hierarchy(&b.class_name, "__get")
+                        .is_some();
+                    (declared, has_get)
+                };
+                if !declared && has_get {
+                    return self.call_instance_method(
+                        Value::Object(obj_rc),
+                        "__get",
+                        vec![Value::String(member.to_string())],
+                    );
+                }
+                let borrowed = obj_rc.borrow();
+                let prop = borrowed
+                    .properties
+                    .get(member)
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                // stdClass (hasil cast `(object)`) tidak terdaftar sebagai class —
+                // object-nya hidup, jadi baca properti tetap sah; cek visibilitas
+                // hanya bila deklarasinya memang ada.
+                if let Some(def) = self.classes.get(&borrowed.class_name)
+                    && let Some(pdecl) = def.properties.iter().find(|p| p.name == *member)
+                {
+                    self.check_visibility(&borrowed.class_name, &pdecl.visibility)?;
+                }
+                Ok(prop)
+            }
+            Value::EnumCase(ec) => match member {
+                "name" => Ok(Value::String(ec.case_name.clone())),
+                "value" => Ok(ec
+                    .backed_value
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or(Value::Null)),
+                _ => Err(format!(
+                    "[Runtime Error] Properti '{}::${}' tidak ada pada enum",
+                    ec.enum_name, member
+                )),
+            },
+            _ => Err("[Runtime Error] Operator '->' hanya bisa dipakai pada object".to_string()),
+        }
     }
 
     fn resolve_class_keyword(&self, name: &str) -> Result<String, String> {
@@ -4660,6 +5295,7 @@ impl Interpreter {
             Value::Int(i) => serde_json::json!(i),
             Value::Float(f) => serde_json::json!(f),
             Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Bytes(b) => serde_json::Value::String(b.iter().map(|x| *x as char).collect()),
             Value::Array(arr) => {
                 let is_list = arr
                     .entries
@@ -4860,9 +5496,10 @@ impl Interpreter {
                     _ => return Err("[Runtime Error] Target unset array tidak valid".to_string()),
                 };
 
-                let Some(mut root_val) = self.current_scope().get(&root_name).cloned() else {
+                let mut root_val = self.get_var(&root_name).unwrap_or(Value::Null);
+                if matches!(root_val, Value::Null) && self.get_var(&root_name).is_err() {
                     return Ok(());
-                };
+                }
 
                 Self::remove_nested_index(&mut root_val, &indices)?;
                 self.set_var(&root_name, root_val);
@@ -4984,10 +5621,8 @@ impl Interpreter {
                 match root {
                     Expr::Variable(name) => {
                         let mut root_val = self
-                            .current_scope()
-                            .get(name)
-                            .cloned()
-                            .unwrap_or_else(|| Value::Array(RadrArray::new()));
+                            .get_var(name)
+                            .unwrap_or_else(|_| Value::Array(RadrArray::new()));
 
                         Self::write_nested_index(&mut root_val, &indices, value)?;
                         self.set_var(name, root_val);
@@ -5190,6 +5825,8 @@ impl Interpreter {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
+            (Value::String(a), Value::Bytes(b)) | (Value::Bytes(b), Value::String(a)) => a.as_bytes() == b.as_slice(),
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Null, Value::Null) => true,
             (Value::Array(a), Value::Array(b)) => a == b,
@@ -5213,6 +5850,11 @@ impl Interpreter {
             }
             (Value::Bool(b), other) | (other, Value::Bool(b)) => *b == other.is_truthy(),
             (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
+            (Value::Null, Value::Bytes(b)) | (Value::Bytes(b), Value::Null) => b.is_empty(),
+            (Value::Int(a), Value::Bytes(b)) | (Value::Bytes(b), Value::Int(a)) => {
+                let s: String = b.iter().map(|x| *x as char).collect();
+                s.parse::<i64>().map(|parsed| parsed == *a).unwrap_or(false)
+            }
             _ => false,
         }
     }
@@ -5249,6 +5891,104 @@ impl Interpreter {
     }
 
     /// Bind parameter (default + variadic) ke scope baru.
+    fn resolve_call_args(&mut self, params: &[Param], args: &[Arg]) -> Result<Vec<Value>, String> {
+        let mut out: Vec<Option<Value>> = vec![None; params.len()];
+        let mut positional_idx = 0usize;
+        let mut saw_named = false;
+        for arg in args {
+            if let Some(name) = &arg.name {
+                saw_named = true;
+                let mut found = None;
+                for (i, p) in params.iter().enumerate() {
+                    if &p.name == name {
+                        found = Some(i);
+                        break;
+                    }
+                }
+                let Some(i) = found else {
+                    return self.throw_runtime_error(&format!("Unknown named parameter ${}", name));
+                };
+                if out[i].is_some() {
+                    return self.throw_runtime_error(&format!("Named parameter ${} overwrites previous argument", name));
+                }
+                out[i] = Some(self.eval_arg_value(arg)?);
+            } else {
+                if saw_named {
+                    return self.throw_runtime_error("Cannot use positional argument after named argument");
+                }
+                // spread handled separately by caller for simple cases; here treat as positional
+                if let Expr::Spread(inner) = &arg.value {
+                    let val = self.eval_expr(inner)?;
+                    match val {
+                        Value::Array(arr) => {
+                            for (_, v) in arr.entries {
+                                if positional_idx >= out.len() {
+                                    // extra args for variadic handled by caller
+                                    out.push(Some(v));
+                                } else {
+                                    out[positional_idx] = Some(v);
+                                }
+                                positional_idx += 1;
+                            }
+                        }
+                        other => {
+                            if positional_idx >= out.len() { out.push(Some(other)); } else { out[positional_idx] = Some(other); }
+                            positional_idx += 1;
+                        }
+                    }
+                } else {
+                    if positional_idx < out.len() {
+                        out[positional_idx] = Some(self.eval_arg_value(arg)?);
+                    } else {
+                        out.push(Some(self.eval_arg_value(arg)?));
+                    }
+                    positional_idx += 1;
+                }
+            }
+        }
+        // fill defaults / missing-required validation
+        let mut final_args: Vec<Value> = Vec::with_capacity(out.len());
+        for (i, v) in out.into_iter().enumerate() {
+            if let Some(val) = v { final_args.push(val); }
+            else if let Some(p) = params.get(i) {
+                if let Some(def) = &p.default { final_args.push(self.eval_expr(def)?); }
+                else {
+                    let msg = format!("Too few arguments: parameter '${}' is required", p.name);
+                    let exc = self.make_exception("ArgumentCountError", &msg);
+                    self.pending_exception = Some(exc);
+                    return Err("__RADR_THROW__".to_string());
+                }
+            } else {
+                final_args.push(Value::Null);
+            }
+        }
+        Ok(final_args)
+    }
+
+    fn throw_runtime_error<T>(&mut self, msg: &str) -> Result<T, String> {
+        let exc = self.make_exception("Error", msg);
+        self.pending_exception = Some(exc);
+        Err("__RADR_THROW__".to_string())
+    }
+
+    fn make_exception(&mut self, class: &str, message: &str) -> Value {
+        if !self.classes.contains_key(class) {
+            self.try_autoload(class).ok();
+        }
+        if self.classes.contains_key(class)
+            && let Ok(v) = self.instantiate_class(class, vec![Value::String(message.to_string())]) {
+                return v;
+            }
+        // fallback to Exception
+        if let Ok(v) = self.instantiate_class("Exception", vec![Value::String(message.to_string())]) {
+            return v;
+        }
+        let mut props = HashMap::new();
+        props.insert("message".to_string(), Value::String(message.to_string()));
+        props.insert("code".to_string(), Value::Int(0));
+        Value::Object(Rc::new(RefCell::new(RadrObject { class_name: class.to_string(), properties: props })))
+    }
+
     fn bind_params(&mut self, params: &[Param], args: &[Value], scope: &mut HashMap<String, Value>) -> Result<(), String> {
         let mut idx = 0;
         for p in params {
@@ -5422,7 +6162,7 @@ impl Interpreter {
         match v {
             Value::Int(_) => "int".to_string(),
             Value::Float(_) => "float".to_string(),
-            Value::String(_) => "string".to_string(),
+            Value::String(_) | Value::Bytes(_) => "string".to_string(),
             Value::Bool(_) => "bool".to_string(),
             Value::Null => "null".to_string(),
             Value::Array(_) => "array".to_string(),
@@ -5455,10 +6195,10 @@ impl Interpreter {
                     }
                     ControlFlow::None => Ok(Value::Null),
                     ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
-                    ControlFlow::Throw(err_val) => Err(format!(
-                        "[Uncaught Exception] {}",
-                        err_val.to_radr_string()
-                    )),
+                    ControlFlow::Throw(err_val) => {
+                        self.pending_exception = Some(err_val);
+                        Err("__RADR_THROW__".to_string())
+                    }
                     ControlFlow::Break(_) | ControlFlow::Continue(_) => {
                         Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
                     }
@@ -5481,10 +6221,10 @@ impl Interpreter {
                     ControlFlow::Return(v) => Ok(v),
                     ControlFlow::None => Ok(Value::Null),
                     ControlFlow::Exit => Err("__RADR_EXIT__".to_string()),
-                    ControlFlow::Throw(err_val) => Err(format!(
-                        "[Uncaught Exception] {}",
-                        err_val.to_radr_string()
-                    )),
+                    ControlFlow::Throw(err_val) => {
+                        self.pending_exception = Some(err_val);
+                        Err("__RADR_THROW__".to_string())
+                    }
                     ControlFlow::Break(_) | ControlFlow::Continue(_) => {
                         Err("[Runtime Error] 'break'/'continue' di luar loop".to_string())
                     }

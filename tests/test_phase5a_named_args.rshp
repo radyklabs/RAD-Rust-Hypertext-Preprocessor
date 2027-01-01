@@ -1,0 +1,21 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) { global $fail; if ($got === $want) { echo "ok   $label\n"; } else { echo "FAIL $label\n"; $fail = $fail + 1; } }
+
+function add($a, $b = 2, $c = 3) { return $a + $b + $c; }
+check("positional", add(1, 2, 3), 6);
+check("named all", add(a: 1, b: 2, c: 3), 6);
+check("named reorder", add(c: 30, a: 10, b: 20), 60);
+check("named skip default", add(a: 1, c: 10), 13);
+check("positional then named", add(1, c: 10), 13);
+
+class C { public function f($x, $y = 5) { return $x + $y; } static function g($x, $y = 1) { return $x - $y; } }
+check("method named", (new C())->f(x: 2, y: 3), 5);
+check("method named skip default", (new C())->f(x: 2), 7);
+check("static named", C::g(y: 2, x: 10), 8);
+
+class D { public $a; public $b; public function __construct($a, $b = 9) { $this->a=$a; $this->b=$b; } }
+$d = new D(b: 2, a: 1);
+check("ctor named reorder", $d->a + $d->b, 3);
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }
