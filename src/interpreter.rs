@@ -493,6 +493,15 @@ impl Interpreter {
         interp.global_constants.insert("PATHINFO_BASENAME".to_string(), Value::Int(2));
         interp.global_constants.insert("PATHINFO_EXTENSION".to_string(), Value::Int(4));
         interp.global_constants.insert("PATHINFO_FILENAME".to_string(), Value::Int(8));
+        // filter_var constants (minimal common set)
+        interp.global_constants.insert("FILTER_VALIDATE_INT".to_string(), Value::Int(257));
+        interp.global_constants.insert("FILTER_VALIDATE_BOOLEAN".to_string(), Value::Int(258));
+        interp.global_constants.insert("FILTER_VALIDATE_BOOL".to_string(), Value::Int(258));
+        interp.global_constants.insert("FILTER_VALIDATE_URL".to_string(), Value::Int(273));
+        interp.global_constants.insert("FILTER_VALIDATE_EMAIL".to_string(), Value::Int(274));
+        interp.global_constants.insert("FILTER_SANITIZE_EMAIL".to_string(), Value::Int(517));
+        interp.global_constants.insert("FILTER_SANITIZE_NUMBER_INT".to_string(), Value::Int(519));
+        interp.global_constants.insert("FILTER_DEFAULT".to_string(), Value::Int(516));
         interp.register_builtin_exceptions();
         interp
     }
@@ -2339,8 +2348,12 @@ impl Interpreter {
                 if args.len() < 2 { return Err("[Runtime Error] array_walk() butuh 2 argumen ($array, $callback)".to_string()); }
                 let arr = match &args[0] { Value::Array(a)=>a.clone(), _=>return Err("[Runtime Error] Argumen ke-1 array_walk() harus array".to_string()) };
                 let cb = args[1].clone();
-                for (_, v) in arr.entries {
-                    self.invoke_callable(cb.clone(), vec![v])?;
+                let userdata = args.get(2).cloned();
+                for (k, v) in arr.entries {
+                    let key_val = match k { ArrayKey::Int(i)=>Value::Int(i), ArrayKey::Str(s)=>Value::String(s) };
+                    let mut call_args = vec![v, key_val];
+                    if let Some(ref u) = userdata { call_args.push(u.clone()); }
+                    self.invoke_callable(cb.clone(), call_args)?;
                 }
                 Ok(Some(Value::Bool(true)))
             }
@@ -2357,16 +2370,21 @@ impl Interpreter {
             }
             "range" => {
                 if args.len() < 2 { return Err("[Runtime Error] range() butuh 2 argumen ($start, $end)".to_string()); }
-                let start = args[0].to_radr_string().parse::<i64>().unwrap_or(0);
-                let end = args[1].to_radr_string().parse::<i64>().unwrap_or(0);
-                let step = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1).abs().max(1);
+                let step = args.get(2).and_then(|v| v.to_radr_string().parse::<i64>().ok()).unwrap_or(1).abs();
+                if step == 0 { return Err("[Runtime Error] range(): step must not be 0".to_string()); }
+                // char range
+                let char_mode = matches!((&args[0], &args[1]), (Value::String(a), Value::String(b)) if a.chars().count()==1 && b.chars().count()==1 && a.chars().next().unwrap().is_ascii_alphabetic() && b.chars().next().unwrap().is_ascii_alphabetic());
                 let mut out = RadrArray::new();
-                if start <= end {
-                    let mut i = start;
-                    while i <= end { out.push(Value::Int(i)); i += step; }
+                if char_mode {
+                    let s = args[0].to_radr_string().chars().next().unwrap() as i64;
+                    let e = args[1].to_radr_string().chars().next().unwrap() as i64;
+                    if s <= e { let mut i=s; while i<=e { out.push(Value::String(((i as u8) as char).to_string())); i+=step; } }
+                    else { let mut i=s; while i>=e { out.push(Value::String(((i as u8) as char).to_string())); i-=step; } }
                 } else {
-                    let mut i = start;
-                    while i >= end { out.push(Value::Int(i)); i -= step; }
+                    let start = args[0].to_radr_string().parse::<i64>().unwrap_or(0);
+                    let end = args[1].to_radr_string().parse::<i64>().unwrap_or(0);
+                    if start <= end { let mut i=start; while i<=end { out.push(Value::Int(i)); i+=step; } }
+                    else { let mut i=start; while i>=end { out.push(Value::Int(i)); i-=step; } }
                 }
                 Ok(Some(Value::Array(out)))
             }
@@ -2568,7 +2586,8 @@ impl Interpreter {
                     out.push(*c);
                     if (i + 1) % len == 0 { out.push_str(&end); }
                 }
-                if chars.is_empty() || !chars.len().is_multiple_of(len) { out.push_str(&end); }
+                if !chars.is_empty() && !chars.len().is_multiple_of(len) { out.push_str(&end); }
+                if chars.is_empty() { /* PHP returns "" */ }
                 Ok(Some(Value::String(out)))
             }
             "wordwrap" => {
@@ -4209,11 +4228,28 @@ impl Interpreter {
             }
             "intval" => {
                 let v = args.first().unwrap_or(&Value::Null);
+                let base = args.get(1).and_then(|x| match x { Value::Int(i)=>Some(*i as i32), _=>None }).unwrap_or(10);
                 let n = match v {
                     Value::Int(i) => *i,
                     Value::Float(f) => *f as i64,
                     Value::Bool(b) => if *b { 1 } else { 0 },
-                    Value::String(s) => s.trim().parse::<i64>().or_else(|_| s.trim().parse::<f64>().map(|f| f as i64)).unwrap_or(0),
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if base == 10 {
+                            // PHP-like: parse leading numeric portion
+                            let mut end = 0usize;
+                            let mut seen_digit = false;
+                            for (i,c) in t.char_indices() {
+                                if (c == '+' || c == '-') && i == 0 { end = i+1; continue; }
+                                if c.is_ascii_digit() { seen_digit = true; end = i+1; continue; }
+                                break;
+                            }
+                            if !seen_digit { 0 } else { t[..end].parse::<i64>().unwrap_or(0) }
+                        } else {
+                            i64::from_str_radix(t.trim_start_matches(['+', '-']), base as u32).unwrap_or(0)
+                                * if t.starts_with('-') { -1 } else { 1 }
+                        }
+                    }
                     Value::Array(a) => if a.entries.is_empty() { 0 } else { 1 },
                     Value::Null => 0,
                     _ => 1,

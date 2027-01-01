@@ -54,6 +54,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `Throwable`/`Error`/`TypeError`/`ArgumentCountError` base hierarchy added; `catch (Throwable ...)` now matches exceptions.
 - Missing required named/positional arguments now throw catchable `ArgumentCountError`; named-arg misuse throws catchable `Error`.
 - `session_destroy()` now deletes persisted session file and clears session cookie; session IDs generated with crypto RNG and cookie IDs validated.
+- `range()` supports single-char ranges and rejects step=0.
+- `array_walk()` passes key and optional userdata to callback.
+- `intval()` parses leading numeric prefix (PHP-like) and accepts base arg.
+- `chunk_split("")` returns empty string (PHP parity).
+- `FILTER_*` common constants registered for `filter_var()`.
 
 ## [0.2.0] - 2026-12-31
 
