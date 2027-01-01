@@ -3623,6 +3623,7 @@ impl Interpreter {
                 if let Some(ref id) = self.session_id { self.session_data.remove(id); }
                 self.session_started = false;
                 self.session_destroyed = true;
+                self.set_var("_SESSION", Value::Array(RadrArray::new()));
                 // session_id tetap diisi agar server bisa hapus file cookie-id ini.
                 Ok(Some(Value::Bool(true)))
             }
