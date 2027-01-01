@@ -59,6 +59,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `intval()` parses leading numeric prefix (PHP-like) and accepts base arg.
 - `chunk_split("")` returns empty string (PHP parity).
 - `FILTER_*` common constants registered for `filter_var()`.
+- `setcookie()` supports basic options (expires/max-age, path, domain, secure, httponly, samesite).
 
 ## [0.2.0] - 2026-12-31
 

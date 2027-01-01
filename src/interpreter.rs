@@ -3623,10 +3623,24 @@ impl Interpreter {
                 }
             }
             "setcookie" => {
-                // ponytail: records Set-Cookie header only; no client-side cookie jar.
+                // Minimal options support: name, value, expires, path, domain, secure, httponly, samesite.
                 let name = args.first().ok_or("[Runtime Error] setcookie() butuh nama cookie")?.to_radr_string();
                 let val = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
-                self.response_headers.push(("Set-Cookie".to_string(), format!("{}={}", name, val)));
+                let mut cookie = format!("{}={}", name, val);
+                if let Some(expires) = args.get(2).and_then(|v| match v { Value::Int(i)=>Some(*i), _=>None })
+                    && expires > 0 {
+                    let max_age = (expires - std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64).max(0);
+                    cookie.push_str(&format!("; Max-Age={}", max_age));
+                }
+                if let Some(path) = args.get(3).map(|v| v.to_radr_string())
+                    && !path.is_empty() { cookie.push_str(&format!("; Path={}", path)); }
+                if let Some(domain) = args.get(4).map(|v| v.to_radr_string())
+                    && !domain.is_empty() { cookie.push_str(&format!("; Domain={}", domain)); }
+                if args.get(5).map(|v| v.is_truthy()).unwrap_or(false) { cookie.push_str("; Secure"); }
+                if args.get(6).map(|v| v.is_truthy()).unwrap_or(false) { cookie.push_str("; HttpOnly"); }
+                if let Some(ss) = args.get(7).map(|v| v.to_radr_string())
+                    && !ss.is_empty() { cookie.push_str(&format!("; SameSite={}", ss)); }
+                self.response_headers.push(("Set-Cookie".to_string(), cookie));
                 Ok(Some(Value::Bool(true)))
             }
 
