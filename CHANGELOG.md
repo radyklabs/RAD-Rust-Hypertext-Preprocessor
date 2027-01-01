@@ -60,6 +60,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `chunk_split("")` returns empty string (PHP parity).
 - `FILTER_*` common constants registered for `filter_var()`.
 - `setcookie()` supports basic options (expires/max-age, path, domain, secure, httponly, samesite).
+- HTTP request/header line reads are capped (16KB request line, 8KB header line) to avoid unbounded memory growth before limit checks.
 
 ## [0.2.0] - 2026-12-31
 

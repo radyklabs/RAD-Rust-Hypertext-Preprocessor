@@ -90,14 +90,39 @@ pub fn start_background_server(host: &str, port: u16, root_dir: &Path) -> Result
     Ok(assigned_port)
 }
 
+fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> Result<String, String> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let available = reader.fill_buf().map_err(|e| format!("Gagal membaca request: {}", e))?;
+        if available.is_empty() { break; }
+        if let Some(pos) = available.iter().position(|b| *b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max { return Err("__LINE_TOO_LONG__".to_string()); }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let take = available.len();
+            if buf.len() + take > max { return Err("__LINE_TOO_LONG__".to_string()); }
+            buf.extend_from_slice(available);
+            reader.consume(take);
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), String> {
     let started = std::time::Instant::now();
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(&mut stream);
-    let mut request_line = String::new();
-    reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("Gagal membaca request: {}", e))?;
+    let request_line = match read_line_limited(&mut reader, 16 * 1024) {
+        Ok(s) => s,
+        Err(e) if e == "__LINE_TOO_LONG__" => {
+            send_response_full(&mut stream, false, 414, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"414 URI Too Long")?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -130,10 +155,14 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     const MAX_HEADER_BYTES: usize = 64 * 1024;
     let mut header_bytes = 0usize;
     loop {
-        let mut header_line = String::new();
-        reader
-            .read_line(&mut header_line)
-            .map_err(|e| format!("Gagal membaca header: {}", e))?;
+        let header_line = match read_line_limited(&mut reader, 8 * 1024) {
+            Ok(s) => s,
+            Err(e) if e == "__LINE_TOO_LONG__" => {
+                send_response_full(&mut stream, is_head, 431, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"431 Request Header Fields Too Large")?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         let trimmed = header_line.trim();
         if trimmed.is_empty() {
             break;
