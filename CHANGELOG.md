@@ -67,7 +67,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Query/multipart field parsing supports `name[]` and `name[key]` (one-level) array fields; multipart parser enforces a max part count.
 - `json_encode()` returns `false` and sets `json_last_error()` on encode failure (instead of fatal).
 - `parse_ini_string()` strips inline comments and supports `key[]` array entries (minimal).
-- `random_bytes()` uses OS CSPRNG (`getrandom`) with fallback.
+- `random_bytes()` returns binary-safe bytes from OS CSPRNG (`getrandom`); `strlen`/`bin2hex`/`base64_*`/hash builtins handle byte strings.
 - Global `[]` indexed assignment uses global-bound scope correctly (array append in global-bound function context).
 - `${__LINE__}`/`${__FILE__}`/other magic constants no longer mis-prefixed in string interpolation preprocessing.
 - Closure/arrow function dynamic calls support named arguments (resolved by parameter signature).

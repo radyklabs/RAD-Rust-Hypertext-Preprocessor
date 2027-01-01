@@ -2529,8 +2529,9 @@ impl Interpreter {
 
             // --- String Helpers ---
             "strlen" => {
-                let val = args.first().ok_or("[Runtime Error] strlen() butuh 1 argumen")?;
-                Ok(Some(Value::Int(val.to_radr_string().chars().count() as i64)))
+                let v = args.first().ok_or("[Runtime Error] strlen() butuh 1 argumen")?;
+                let n = match v { Value::Bytes(b) => b.len(), other => other.to_radr_string().chars().count() };
+                Ok(Some(Value::Int(n as i64)))
             }
             "strtoupper" => {
                 let val = args.first().ok_or("[Runtime Error] strtoupper() butuh 1 argumen")?;
@@ -3663,16 +3664,16 @@ impl Interpreter {
 
             // --- Phase 2: URL/Env/System/Debug ---
             // --- Phase 2: Hash/Crypto ---
-            "md5" => { let s=args.first().ok_or("[Runtime Error] md5() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(format!("{:x}", md5::compute(s.as_bytes()))))) }
-            "sha1" => { let s=args.first().ok_or("[Runtime Error] sha1() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(format!("{:x}", sha1::Sha1::digest(s.as_bytes()))))) }
+            "md5" => { let v=args.first().ok_or("[Runtime Error] md5() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; Ok(Some(Value::String(format!("{:x}", md5::compute(bytes))))) }
+            "sha1" => { let v=args.first().ok_or("[Runtime Error] sha1() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; Ok(Some(Value::String(format!("{:x}", sha1::Sha1::digest(bytes))))) }
             "hash" => {
                 let algo=args.first().ok_or("[Runtime Error] hash() butuh 2 argumen")?.to_radr_string();
-                let data=args.get(1).ok_or("[Runtime Error] hash() butuh 2 argumen")?.to_radr_string();
+                let data_bytes = match args.get(1).ok_or("[Runtime Error] hash() butuh 2 argumen")? { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() };
                 let hex = match algo.as_str() {
-                    "md5" => format!("{:x}", md5::compute(data.as_bytes())),
-                    "sha1" => format!("{:x}", sha1::Sha1::digest(data.as_bytes())),
-                    "sha256" => format!("{:x}", sha2::Sha256::digest(data.as_bytes())),
-                    "sha512" => format!("{:x}", sha2::Sha256::digest(data.as_bytes())),
+                    "md5" => format!("{:x}", md5::compute(&data_bytes)),
+                    "sha1" => format!("{:x}", sha1::Sha1::digest(&data_bytes)),
+                    "sha256" => format!("{:x}", sha2::Sha256::digest(&data_bytes)),
+                    "sha512" => format!("{:x}", sha2::Sha512::digest(&data_bytes)),
                     _ => return Err(format!("[Runtime Error] hash(): algoritma '{}' tidak didukung", algo)),
                 };
                 Ok(Some(Value::String(hex)))
@@ -4071,11 +4072,11 @@ impl Interpreter {
             "sqrt" => { let v=args.first().ok_or("[Runtime Error] sqrt() butuh 1 argumen")?.to_radr_string().parse::<f64>().unwrap_or(0.0); Ok(Some(Value::Float(v.sqrt()))) }
 
             // --- Phase 2: Encoding ---
-            "base64_encode" => { let s=args.first().ok_or("[Runtime Error] base64_encode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(base64_encode_bytes(s.as_bytes())))) }
-            "base64_decode" => { let s=args.first().ok_or("[Runtime Error] base64_decode() butuh 1 argumen")?.to_radr_string(); match base64_decode_bytes(&s) { Some(b)=>Ok(Some(Value::String(String::from_utf8_lossy(&b).into_owned()))), None=>Ok(Some(Value::Bool(false))) } }
+            "base64_encode" => { let v=args.first().ok_or("[Runtime Error] base64_encode() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; Ok(Some(Value::String(base64_encode_bytes(&bytes)))) }
+            "base64_decode" => { let s=args.first().ok_or("[Runtime Error] base64_decode() butuh 1 argumen")?.to_radr_string(); match base64_decode_bytes(&s) { Some(b)=>Ok(Some(Value::Bytes(b))), None=>Ok(Some(Value::Bool(false))) } }
             "urlencode" => { let s=args.first().ok_or("[Runtime Error] urlencode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(url_encode_component(&s)))) }
             "urldecode" => { let s=args.first().ok_or("[Runtime Error] urldecode() butuh 1 argumen")?.to_radr_string(); Ok(Some(Value::String(url_decode_component(&s)))) }
-            "bin2hex" => { let s=args.first().ok_or("[Runtime Error] bin2hex() butuh 1 argumen")?.to_radr_string(); let mut o=String::new(); for b in s.as_bytes(){ o.push_str(&format!("{:02x}", b)); } Ok(Some(Value::String(o))) }
+            "bin2hex" => { let v=args.first().ok_or("[Runtime Error] bin2hex() butuh 1 argumen")?; let bytes = match v { Value::Bytes(b)=>b.clone(), other=>other.to_radr_string().into_bytes() }; let mut o=String::new(); for b in bytes { o.push_str(&format!("{:02x}", b)); } Ok(Some(Value::String(o))) }
             "uniqid" => {
                 let prefix=args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -4089,9 +4090,8 @@ impl Interpreter {
                     let mut seed=Self::rand_u64();
                     for b in bytes.iter_mut() { seed ^= seed<<13; seed ^= seed>>7; seed ^= seed<<17; *b = (seed & 0xff) as u8; }
                 }
-                // Return raw bytes as string (PHP random_bytes returns binary string).
-                let out: String = bytes.iter().map(|b| *b as char).collect();
-                Ok(Some(Value::String(out)))
+                // Return binary-safe bytes.
+                Ok(Some(Value::Bytes(bytes)))
             }
 
             // --- SQLite Database Functions ---
@@ -4266,14 +4266,14 @@ impl Interpreter {
                 };
                 Ok(Some(Value::Bool(res)))
             }
-            "is_string" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::String(_)))))),
+            "is_string" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::String(_) | Value::Bytes(_)))))),
             "is_array" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::Array(_)))))),
             "is_object" => Ok(Some(Value::Bool(matches!(args.first(), Some(Value::Object(_)))))),
             "gettype" => {
                 let t = match args.first().unwrap_or(&Value::Null) {
                     Value::Int(_) => "integer",
                     Value::Float(_) => "double",
-                    Value::String(_) => "string",
+                    Value::String(_) | Value::Bytes(_) => "string",
                     Value::Bool(_) => "boolean",
                     Value::Array(_) => "array",
                     Value::Object(_) => "object",
@@ -5276,6 +5276,7 @@ impl Interpreter {
             Value::Int(i) => serde_json::json!(i),
             Value::Float(f) => serde_json::json!(f),
             Value::String(s) => serde_json::Value::String(s.clone()),
+            Value::Bytes(b) => serde_json::Value::String(b.iter().map(|x| *x as char).collect()),
             Value::Array(arr) => {
                 let is_list = arr
                     .entries
@@ -5805,6 +5806,8 @@ impl Interpreter {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
+            (Value::String(a), Value::Bytes(b)) | (Value::Bytes(b), Value::String(a)) => a.as_bytes() == b.as_slice(),
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Null, Value::Null) => true,
             (Value::Array(a), Value::Array(b)) => a == b,
@@ -5828,6 +5831,11 @@ impl Interpreter {
             }
             (Value::Bool(b), other) | (other, Value::Bool(b)) => *b == other.is_truthy(),
             (Value::Null, Value::String(s)) | (Value::String(s), Value::Null) => s.is_empty(),
+            (Value::Null, Value::Bytes(b)) | (Value::Bytes(b), Value::Null) => b.is_empty(),
+            (Value::Int(a), Value::Bytes(b)) | (Value::Bytes(b), Value::Int(a)) => {
+                let s: String = b.iter().map(|x| *x as char).collect();
+                s.parse::<i64>().map(|parsed| parsed == *a).unwrap_or(false)
+            }
             _ => false,
         }
     }
@@ -6135,7 +6143,7 @@ impl Interpreter {
         match v {
             Value::Int(_) => "int".to_string(),
             Value::Float(_) => "float".to_string(),
-            Value::String(_) => "string".to_string(),
+            Value::String(_) | Value::Bytes(_) => "string".to_string(),
             Value::Bool(_) => "bool".to_string(),
             Value::Null => "null".to_string(),
             Value::Array(_) => "array".to_string(),
