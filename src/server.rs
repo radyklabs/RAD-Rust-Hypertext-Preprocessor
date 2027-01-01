@@ -106,17 +106,18 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
 
     let method = parts[0].to_string();
     let raw_uri = parts[1].to_string();
+    let is_head = method == "HEAD";
     let allowed = ["GET","HEAD","POST","PUT","DELETE","PATCH","OPTIONS"];
     if !allowed.contains(&method.as_str()) {
-        send_response(&mut stream, 405, &[("Content-Type".into(),"text/plain; charset=utf-8".into()),("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into())], b"405 Method Not Allowed")?;
+        send_response_full(&mut stream, is_head, 405, &[("Content-Type".into(),"text/plain; charset=utf-8".into()),("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into())], b"405 Method Not Allowed")?;
         return Ok(());
     }
     if raw_uri.len() > 8192 {
-        send_response(&mut stream, 414, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"414 URI Too Long")?;
+        send_response_full(&mut stream, is_head, 414, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"414 URI Too Long")?;
         return Ok(());
     }
     if method == "OPTIONS" {
-        send_response(&mut stream, 204, &[("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into()),("Content-Length".into(),"0".into())], b"")?;
+        send_response_full(&mut stream, is_head, 204, &[("Allow".into(),"GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS".into()),("Content-Length".into(),"0".into())], b"")?;
         return Ok(());
     }
 
@@ -125,6 +126,9 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     let mut content_type = String::new();
     let mut cookie_header = String::new();
     let mut headers: Vec<(String, String)> = Vec::new();
+    const MAX_HEADERS: usize = 100;
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+    let mut header_bytes = 0usize;
     loop {
         let mut header_line = String::new();
         reader
@@ -133,6 +137,11 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         let trimmed = header_line.trim();
         if trimmed.is_empty() {
             break;
+        }
+        header_bytes += header_line.len();
+        if header_bytes > MAX_HEADER_BYTES || headers.len() >= MAX_HEADERS {
+            send_response_full(&mut stream, is_head, 431, &[("Content-Type".into(),"text/plain; charset=utf-8".into())], b"431 Request Header Fields Too Large")?;
+            return Ok(());
         }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key = k.trim().to_string();
@@ -148,13 +157,16 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         }
     }
 
+    let accept_header = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("Accept")).map(|(_, v)| v.to_ascii_lowercase()).unwrap_or_default();
+    let wants_json = accept_header.contains("application/json") && !accept_header.contains("text/html");
+
     // Baca HTTP Request Body jika ada (size limit)
     const MAX_BODY: usize = 8 * 1024 * 1024;
     let mut raw_body = String::new();
     let mut raw_body_bytes: Vec<u8> = Vec::new();
     if content_length > 0 {
         if content_length > MAX_BODY {
-            send_response(&mut stream, 413, &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())], b"413 Payload Too Large")?;
+            send_response_full(&mut stream, is_head, 413, &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())], b"413 Payload Too Large")?;
             return Ok(());
         }
         raw_body_bytes = vec![0u8; content_length];
@@ -170,28 +182,15 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
     let target_file = match resolve_safe_path(root_dir, raw_path) {
         Some(path) => path,
         None => {
-            send_response(
-                &mut stream,
-                403,
-                &[("Content-Type".to_string(), "text/plain; charset=utf-8".to_string())],
-                b"403 Forbidden",
-            )?;
+            send_error(&mut stream, is_head, wants_json, 403, "403 Forbidden", "Forbidden")?;
             return Ok(());
         }
     };
 
     if !target_file.exists() || !target_file.is_file() {
         log_request(&method, &raw_uri, 404, started);
-        let body = format!(
-            "<h1>404 Not Found</h1><p>File <code>{}</code> tidak ditemukan.</p>",
-            raw_path
-        );
-        send_response(
-            &mut stream,
-            404,
-            &[("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
-            body.as_bytes(),
-        )?;
+        let msg = format!("File {} tidak ditemukan", raw_path);
+        send_error(&mut stream, is_head, wants_json, 404, "404 Not Found", &msg)?;
         return Ok(());
     }
 
@@ -268,21 +267,32 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
                         "text/html; charset=utf-8".to_string(),
                     ));
                 }
-                send_response(&mut stream, status, &headers, body.as_bytes())?;
+                send_response_full(&mut stream, is_head, status, &headers, body.as_bytes())?;
             }
             Err(err_msg) => {
                 log_request(&method, &raw_uri, 500, started);
                 eprintln!("{}", err_msg);
-                let error_html = format!(
-                    "<pre style=\"background:#1e1e1e;color:#ff6b6b;padding:16px;border-radius:6px;\">{}</pre>",
-                    escape_html(&err_msg)
-                );
-                send_response(
-                    &mut stream,
-                    500,
-                    &[("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
-                    error_html.as_bytes(),
-                )?;
+                if wants_json {
+                    send_response_full(
+                        &mut stream,
+                        is_head,
+                        500,
+                        &[("Content-Type".to_string(), "application/json; charset=utf-8".to_string())],
+                        format!("{{\"error\":\"Internal Server Error\",\"message\":\"{}\"}}", escape_json(&err_msg)).as_bytes(),
+                    )?;
+                } else {
+                    let error_html = format!(
+                        "<pre style=\"background:#1e1e1e;color:#ff6b6b;padding:16px;border-radius:6px;\">{}</pre>",
+                        escape_html(&err_msg)
+                    );
+                    send_response_full(
+                        &mut stream,
+                        is_head,
+                        500,
+                        &[("Content-Type".to_string(), "text/html; charset=utf-8".to_string())],
+                        error_html.as_bytes(),
+                    )?;
+                }
             }
         }
     } else {
@@ -298,14 +308,15 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
         let not_modified = inm.as_deref().map(|v| v == etag).unwrap_or(false) || ims.map(|t| t >= mtime as i64).unwrap_or(false);
         if not_modified {
             log_request(&method, &raw_uri, 304, started);
-            send_response(&mut stream, 304, &[("ETag".to_string(), etag), ("Cache-Control".to_string(), "no-cache".to_string())], b"")?;
+            send_response_full(&mut stream, is_head, 304, &[("ETag".to_string(), etag), ("Cache-Control".to_string(), "no-cache".to_string())], b"")?;
         } else {
             log_request(&method, &raw_uri, 200, started);
             let bytes = fs::read(&target_file)
                 .map_err(|e| format!("Gagal membaca file statis: {}", e))?;
             let mime = detect_mime_type(ext);
-            send_response(
+            send_response_full(
                 &mut stream,
+                is_head,
                 200,
                 &[("Content-Type".to_string(), mime.to_string()), ("ETag".to_string(), etag), ("Cache-Control".to_string(), "no-cache".to_string())],
                 &bytes,
@@ -705,14 +716,37 @@ fn status_text(code: u16) -> &'static str {
         415 => "415 Unsupported Media Type",
         422 => "422 Unprocessable Entity",
         429 => "429 Too Many Requests",
+        431 => "431 Request Header Fields Too Large",
         500 => "500 Internal Server Error",
         503 => "503 Service Unavailable",
         _ => "500 Internal Server Error",
     }
 }
 
-fn send_response(
+fn escape_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t")
+}
+
+fn send_error(
     stream: &mut TcpStream,
+    head_only: bool,
+    wants_json: bool,
+    status: u16,
+    title: &str,
+    message: &str,
+) -> Result<(), String> {
+    if wants_json {
+        let body = format!("{{\"error\":\"{}\",\"message\":\"{}\"}}", escape_json(title), escape_json(message));
+        send_response_full(stream, head_only, status, &[("Content-Type".to_string(), "application/json; charset=utf-8".to_string())], body.as_bytes())
+    } else {
+        let body = format!("<h1>{}</h1><p>{}</p>", escape_html(title), escape_html(message));
+        send_response_full(stream, head_only, status, &[("Content-Type".to_string(), "text/html; charset=utf-8".to_string())], body.as_bytes())
+    }
+}
+
+fn send_response_full(
+    stream: &mut TcpStream,
+    head_only: bool,
     status_code: u16,
     headers: &[(String, String)],
     body: &[u8],
@@ -730,9 +764,11 @@ fn send_response(
     stream
         .write_all(header_block.as_bytes())
         .map_err(|e| format!("Gagal mengirim header: {}", e))?;
-    stream
-        .write_all(body)
-        .map_err(|e| format!("Gagal mengirim body: {}", e))?;
+    if !head_only {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("Gagal mengirim body: {}", e))?;
+    }
     stream
         .flush()
         .map_err(|e| format!("Gagal flush stream: {}", e))?;
@@ -754,6 +790,11 @@ mod tests {
     fn status_text_unknown_is_500() {
         assert_eq!(status_text(200), "200 OK");
         assert_eq!(status_text(418), "500 Internal Server Error");
+    }
+
+    #[test]
+    fn escape_json_escapes_quotes_newlines() {
+        assert_eq!(escape_json("a\"b\nc"), "a\\\"b\\nc");
     }
 
     #[test]

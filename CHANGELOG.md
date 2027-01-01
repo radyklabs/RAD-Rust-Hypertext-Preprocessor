@@ -37,6 +37,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Static file serving: `ETag` (weak) + `If-None-Match` / `If-Modified-Since` -> `304 Not Modified`; `Cache-Control: no-cache`.
 - Request access logging with latency (`[status] METHOD URI 12.3ms`), optional JSON lines via `RSHP_ACCESS_LOG=json`.
 - New CLI: `rshp init [folder]` scaffolds `settings.json`, `public/`, `public/index.rshp`.
+- `HEAD` handled without response body (script/static/error responses).
+- Accept-aware error bodies: `Accept: application/json` -> JSON error envelope; otherwise HTML.
+- Header limits: max 100 headers / 64KB total -> `431 Request Header Fields Too Large`.
 
 ### Deferred (5B)
 - `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).
