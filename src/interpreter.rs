@@ -3640,6 +3640,25 @@ impl Interpreter {
                     Ok(Some(Value::String(new_id)))
                 }
             }
+            "session_regenerate_id" => {
+                let delete_old = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+                let old = self.session_id.clone();
+                let new_id = Self::new_session_id();
+                if delete_old {
+                    if let Some(ref old_id) = old {
+                        self.session_data.remove(old_id);
+                    }
+                } else if let Some(old_id) = old.clone()
+                    && let Some(data) = self.session_data.remove(&old_id) {
+                        self.session_data.insert(new_id.clone(), data);
+                    }
+                self.session_id = Some(new_id);
+                self.session_started = true;
+                self.session_destroyed = false;
+                // tell server to rotate cookie/file; carried via response header marker
+                self.response_headers.push(("X-RSHP-Session-Regenerate".to_string(), if delete_old { "1".to_string() } else { "0".to_string() }));
+                Ok(Some(Value::Bool(true)))
+            }
             "setcookie" => {
                 // Minimal options support: name, value, expires, path, domain, secure, httponly, samesite.
                 let name = args.first().ok_or("[Runtime Error] setcookie() butuh nama cookie")?.to_radr_string();
@@ -4398,7 +4417,7 @@ impl Interpreter {
                     "parse_url", "getenv", "putenv", "error_reporting", "version_compare", "phpversion",
                     "print_r", "var_dump", "var_export",
                     "preg_match", "preg_match_all", "preg_replace", "preg_split",
-                    "session_start", "session_destroy", "session_id", "setcookie",
+                    "session_start", "session_destroy", "session_id", "session_regenerate_id", "setcookie",
                     "json_encode", "json_decode", "json_validate",
                     "header", "http_response_code", "db_connect", "db_exec", "db_query", "db_last_insert_id",
                     "file_exists", "is_file", "is_dir", "readfile",

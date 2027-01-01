@@ -20,7 +20,7 @@ use value::{RadrArray, Value};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_version() {
-    println!("rshp {}", VERSION);
+    println!("RSHP {}", VERSION);
 }
 
 fn main() {

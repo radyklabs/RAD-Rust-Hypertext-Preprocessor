@@ -414,13 +414,28 @@ fn execute_radr_web(
         Err(e) => return Err(e),
     };
 
-    // persist / destroy session
+    // handle session_regenerate_id marker
+    let mut regenerate = false;
+    result.1.retain(|(k,_v)| {
+        if k.eq_ignore_ascii_case("X-RSHP-Session-Regenerate") { regenerate = true; false } else { true }
+    });
+
+    // persist / destroy / regenerate session
     if interpreter.session_destroyed {
         if let Some(ref id) = interpreter.session_id {
             delete_session_file(id);
             result.1.push(("Set-Cookie".to_string(), "RSHPSESSID=deleted; Path=/; Max-Age=0; HttpOnly; SameSite=Lax".to_string()));
         }
     } else if interpreter.session_started {
+        if regenerate {
+            // data was moved (or dropped) to the new id; remove the old file either way
+            if let Some(ref old_sid) = sid { delete_session_file(old_sid); }
+            // always issue new cookie on regenerate
+            if let Some(ref id) = interpreter.session_id {
+                result.1.retain(|(k,v)| !(k.eq_ignore_ascii_case("Set-Cookie") && v.starts_with("RSHPSESSID=")));
+                result.1.push(("Set-Cookie".to_string(), format!("RSHPSESSID={}; Path=/; HttpOnly; SameSite=Lax", id)));
+            }
+        }
         if interpreter.session_id.is_none() {
             interpreter.session_id = Some(interpreter_new_session_id());
         }

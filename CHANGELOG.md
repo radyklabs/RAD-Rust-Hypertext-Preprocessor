@@ -33,6 +33,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Request body size limit (8MB) -> `413 Payload Too Large`.
 - `multipart/form-data` parsing -> `$_POST` + `$_FILES` (tmp upload file); added `is_uploaded_file()` / `move_uploaded_file()`.
 - File-backed session persistence (`/tmp/rshp_sessions/<id>.json`) keyed by `RSHPSESSID` cookie; session saved on request end when started.
+- `session_regenerate_id()` builtin (rotate session id; optional `delete_old=true` drops old data; server rotates cookie and removes old session file).
 - HTTP hardening (minimal): read timeout, method allowlist + `OPTIONS`/`405`, URI length limit (`414`), explicit `Connection: close`, status-text map fixed (no unknown->200).
 - Static file serving: `ETag` (weak) + `If-None-Match` / `If-Modified-Since` -> `304 Not Modified`; `Cache-Control: no-cache`.
 - Request access logging with latency (`[status] METHOD URI 12.3ms`), optional JSON lines via `RSHP_ACCESS_LOG=json`.
@@ -54,6 +55,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `Throwable`/`Error`/`TypeError`/`ArgumentCountError` base hierarchy added; `catch (Throwable ...)` now matches exceptions.
 - Missing required named/positional arguments now throw catchable `ArgumentCountError`; named-arg misuse throws catchable `Error`.
 - `session_destroy()` now deletes persisted session file, clears session cookie, and resets `$_SESSION`; session IDs generated with crypto RNG and cookie IDs validated.
+- `session_regenerate_id()` rotates the session id, migrates session data (default) or drops it (`delete_old=true`), and the server removes the old session file and re-issues the `RSHPSESSID` cookie.
 - `range()` supports single-char ranges and rejects step=0.
 - `array_walk()` passes key and optional userdata to callback.
 - `intval()` parses leading numeric prefix (PHP-like) and accepts base arg.
