@@ -612,6 +612,8 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> (RadrArray, RadrArray) {
     let marker = format!("--{}", boundary).into_bytes();
     // split by boundary
     let mut pos = 0usize;
+    let mut parts_seen = 0usize;
+    const MAX_PARTS: usize = 200;
     while pos < body.len() {
         // find marker
         let Some(mpos) = find_bytes(body, &marker, pos) else { break; };
@@ -628,6 +630,8 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> (RadrArray, RadrArray) {
         // split headers/body
         let sep = find_bytes(part, b"\r\n\r\n", 0).map(|i| (i,4)).or_else(|| find_bytes(part, b"\n\n", 0).map(|i|(i,2)));
         if let Some((h_end, sep_len)) = sep {
+            parts_seen += 1;
+            if parts_seen > MAX_PARTS { break; }
             let headers = String::from_utf8_lossy(&part[..h_end]).to_string();
             let content = &part[h_end+sep_len..];
             let mut name = String::new();
@@ -658,9 +662,9 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> (RadrArray, RadrArray) {
                 farr.set(ArrayKey::Str("tmp_name".into()), Value::String(tmp.to_string_lossy().into_owned()));
                 farr.set(ArrayKey::Str("error".into()), Value::Int(0));
                 farr.set(ArrayKey::Str("size".into()), Value::Int(content.len() as i64));
-                files.set(ArrayKey::Str(name), Value::Array(farr));
+                set_request_value(&mut files, &name, Value::Array(farr));
             } else {
-                post.set(ArrayKey::Str(name), Value::String(String::from_utf8_lossy(content).into_owned()));
+                set_request_value(&mut post, &name, Value::String(String::from_utf8_lossy(content).into_owned()));
             }
         }
         pos = next;
@@ -671,6 +675,32 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> (RadrArray, RadrArray) {
 fn find_bytes(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     if needle.is_empty() || start >= hay.len() { return None; }
     hay[start..].windows(needle.len()).position(|w| w == needle).map(|i| i + start)
+}
+
+fn set_request_value(arr: &mut RadrArray, key: &str, value: Value) {
+    // minimal PHP-like: name[] appends, name[key] sets nested key (one level)
+    if let Some(base) = key.strip_suffix("[]") {
+        let mut existing = match arr.get(&ArrayKey::Str(base.to_string())) {
+            Some(Value::Array(a)) => a.clone(),
+            _ => RadrArray::new(),
+        };
+        existing.push(value);
+        arr.set(ArrayKey::Str(base.to_string()), Value::Array(existing));
+        return;
+    }
+    if let Some(open) = key.find('[') && key.ends_with(']') {
+        let base = &key[..open];
+        let inner = &key[open+1..key.len()-1];
+        let mut existing = match arr.get(&ArrayKey::Str(base.to_string())) {
+            Some(Value::Array(a)) => a.clone(),
+            _ => RadrArray::new(),
+        };
+        if inner.is_empty() { existing.push(value); }
+        else { existing.set(ArrayKey::Str(inner.to_string()), value); }
+        arr.set(ArrayKey::Str(base.to_string()), Value::Array(existing));
+        return;
+    }
+    arr.set(ArrayKey::Str(key.to_string()), value);
 }
 
 fn parse_query_string(query: &str) -> RadrArray {
@@ -689,7 +719,7 @@ fn parse_query_string(query: &str) -> RadrArray {
         };
         let key = url_decode(raw_k);
         let val = url_decode(raw_v);
-        arr.set(ArrayKey::Str(key), Value::String(val));
+        set_request_value(&mut arr, &key, Value::String(val));
     }
 
     arr

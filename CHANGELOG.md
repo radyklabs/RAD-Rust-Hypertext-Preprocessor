@@ -64,6 +64,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `is_uploaded_file()`/`move_uploaded_file()` validate upload temp-file path (name prefix + temp dir + regular file), not just substring match.
 - Early HTTP rejects (405/414/OPTIONS/431/413/403) are access-logged; multipart temp upload filenames are unique to avoid collisions.
 - `$_REQUEST` now includes cookie values (minimal GPC merge).
+- Query/multipart field parsing supports `name[]` and `name[key]` (one-level) array fields; multipart parser enforces a max part count.
 - `json_encode()` returns `false` and sets `json_last_error()` on encode failure (instead of fatal).
 - `parse_ini_string()` strips inline comments and supports `key[]` array entries (minimal).
 - `random_bytes()` uses OS CSPRNG (`getrandom`) with fallback.
