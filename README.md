@@ -237,7 +237,7 @@ Desktop packaging notes (by OS):
 | **Windows** | WebView2 runtime (installed by default on Win10/11) | `.exe` runs standalone; set `icon` in `settings.json` or pass `--icon icon.png`; no console window suppression yet. |
 | **Linux** | WebKitGTK | Best-effort desktop target; `--icon` supported where the window manager honors it. |
 
-Session storage for the HTTP server defaults to `<temp>/rshp_sessions`; override with `RSHP_SESSION_DIR=/path/to/sessions`.
+Session storage for the HTTP server defaults to `<temp>/rshp_sessions`; override with `RSHP_SESSION_DIR=/path/to/sessions`. `session_regenerate_id()` rotates session IDs (and server rotates cookie + removes old file). JSON `application/json` request bodies (object root) populate `$_POST`.
 
 ### 5) Useful commands
 

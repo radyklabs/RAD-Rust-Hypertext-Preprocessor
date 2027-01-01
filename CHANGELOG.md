@@ -6,7 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## [Unreleased]
 
-> Target release: **0.3.0** (MINOR, not tagged). Evaluation: backward-compatible Phase 5A language additions (nullsafe `?->`, throw expression, heredoc/nowdoc, named arguments, first-class callable syntax, attributes accepted) + throw-propagation bugfix + Phase 5B stdlib core (scalar conversion/introspection, string/array/regex/json/ini helpers, filter_var minimal, real json_last_error state); no breaking API/CLI/config changes. Promote this section to `0.3.0 - YYYY-MM-DD` only on explicit release command.
+## [0.3.0] - 2027-01-01
+
+Backward-compatible Phase 5A language additions (nullsafe `?->`, throw expression, heredoc/nowdoc, named arguments, first-class callable syntax, attributes accepted) + throw-propagation bugfix + Phase 5B stdlib core + Phase 5C web runtime hardening (core) + Phase 6A partial server/JSON transport. No breaking API/CLI/config changes.
 
 ### Added
 
