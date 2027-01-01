@@ -113,6 +113,8 @@ fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> Result<String, S
 
 fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), String> {
     let started = std::time::Instant::now();
+    let remote_addr = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let server_port = stream.local_addr().map(|a| a.port().to_string()).unwrap_or_default();
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut reader = BufReader::new(&mut stream);
     let request_line = match read_line_limited(&mut reader, 16 * 1024) {
@@ -244,6 +246,8 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             (parse_query_string(&raw_body), RadrArray::new())
         } else if content_type.contains("multipart/form-data") {
             parse_multipart(&content_type, &raw_body_bytes)
+        } else if content_type.contains("application/json") {
+            (json_body_to_array(&raw_body), RadrArray::new())
         } else {
             (RadrArray::new(), RadrArray::new())
         };
@@ -257,26 +261,20 @@ fn handle_connection(mut stream: TcpStream, root_dir: &Path) -> Result<(), Strin
             request_array.set(k.clone(), v.clone());
         }
         let mut server_array = RadrArray::new();
-        server_array.set(
-            ArrayKey::Str("REQUEST_METHOD".to_string()),
-            Value::String(method.clone()),
-        );
-        server_array.set(
-            ArrayKey::Str("REQUEST_URI".to_string()),
-            Value::String(raw_uri.clone()),
-        );
-        server_array.set(
-            ArrayKey::Str("CONTENT_TYPE".to_string()),
-            Value::String(content_type.clone()),
-        );
-        server_array.set(
-            ArrayKey::Str("RAW_BODY".to_string()),
-            Value::String(raw_body.clone()),
-        );
-        server_array.set(
-            ArrayKey::Str("SCRIPT_FILENAME".to_string()),
-            Value::String(target_file.display().to_string()),
-        );
+        server_array.set(ArrayKey::Str("REQUEST_METHOD".to_string()), Value::String(method.clone()));
+        server_array.set(ArrayKey::Str("REQUEST_URI".to_string()), Value::String(raw_uri.clone()));
+        let (path_only, q_only) = raw_uri.split_once('?').unwrap_or((raw_uri.as_str(), ""));
+        server_array.set(ArrayKey::Str("SCRIPT_NAME".to_string()), Value::String(path_only.to_string()));
+        server_array.set(ArrayKey::Str("PHP_SELF".to_string()), Value::String(path_only.to_string()));
+        server_array.set(ArrayKey::Str("QUERY_STRING".to_string()), Value::String(q_only.to_string()));
+        server_array.set(ArrayKey::Str("CONTENT_TYPE".to_string()), Value::String(content_type.clone()));
+        server_array.set(ArrayKey::Str("CONTENT_LENGTH".to_string()), Value::String(content_length.to_string()));
+        server_array.set(ArrayKey::Str("REMOTE_ADDR".to_string()), Value::String(remote_addr.clone()));
+        server_array.set(ArrayKey::Str("SERVER_PORT".to_string()), Value::String(server_port.clone()));
+        server_array.set(ArrayKey::Str("SERVER_PROTOCOL".to_string()), Value::String("HTTP/1.1".to_string()));
+        server_array.set(ArrayKey::Str("DOCUMENT_ROOT".to_string()), Value::String(root_dir.display().to_string()));
+        server_array.set(ArrayKey::Str("RAW_BODY".to_string()), Value::String(raw_body.clone()));
+        server_array.set(ArrayKey::Str("SCRIPT_FILENAME".to_string()), Value::String(target_file.display().to_string()));
         // expose headers as HTTP_*
         for (k,v) in &headers {
             let name = "HTTP_".to_string() + &k.to_uppercase().replace('-', "_");
@@ -613,6 +611,20 @@ fn json_to_value(v: &serde_json::Value) -> Value {
             for (k,val) in obj { a.set(ArrayKey::Str(k.clone()), json_to_value(val)); }
             Value::Array(a)
         }
+    }
+}
+
+
+fn json_body_to_array(raw: &str) -> RadrArray {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return RadrArray::new(); }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Object(map)) => {
+            let mut arr = RadrArray::new();
+            for (k, v) in map { arr.set(ArrayKey::Str(k), json_to_value(&v)); }
+            arr
+        }
+        _ => RadrArray::new(),
     }
 }
 

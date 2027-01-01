@@ -43,6 +43,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Header limits: max 100 headers / 64KB total -> `431 Request Header Fields Too Large`.
 - Session dir configurable via `RSHP_SESSION_DIR` (default temp dir).
 - README: desktop packaging/platform notes (macOS/Windows/Linux) + session dir note.
+- `$_SERVER` now also exposes `SCRIPT_NAME`/`PHP_SELF`, `QUERY_STRING`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `SERVER_PORT`, `SERVER_PROTOCOL`, `DOCUMENT_ROOT`.
+- `application/json` request bodies (object root) are parsed into `$_POST` (minimal JSON-body support).
 
 ### Deferred (5B)
 - `JSON_*` flags/bitmask constants (needs cross-API flag plumbing).
