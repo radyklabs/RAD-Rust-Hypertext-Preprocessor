@@ -68,6 +68,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - `json_encode()` returns `false` and sets `json_last_error()` on encode failure (instead of fatal).
 - `parse_ini_string()` strips inline comments and supports `key[]` array entries (minimal).
 - `random_bytes()` uses OS CSPRNG (`getrandom`) with fallback.
+- Global `[]` indexed assignment uses global-bound scope correctly (array append in global-bound function context).
 - `${__LINE__}`/`${__FILE__}`/other magic constants no longer mis-prefixed in string interpolation preprocessing.
 - Closure/arrow function dynamic calls support named arguments (resolved by parameter signature).
 - Nullsafe chain propagation: after `?->` short-circuits to null, subsequent `->` access also stays null-safe in the same chain.

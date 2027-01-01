@@ -1,0 +1,98 @@
+<?rshp
+$fail = 0;
+function check($label, $got, $want) {
+    global $fail;
+    if ($got === $want) { echo "ok   $label\n"; }
+    else { echo "FAIL $label got=" . var_export($got, true) . " want=" . var_export($want, true) . "\n"; $fail++; }
+}
+
+// UTF-8 string/interpolation (audit fix) — RSHP strlen is char-count
+check("utf8 strlen chars", strlen("é"), 1);
+check("utf8 strlen bytes", strlen(bin2hex("é")), 4);
+check("utf8 bin2hex", bin2hex("é"), "c3a9");
+$u = "é";
+check("utf8 interp", bin2hex("$u"), "c3a9");
+$h = <<<EOT
+héllo
+EOT;
+check("utf8 heredoc", bin2hex($h), bin2hex("héllo"));
+
+// Throwable / Error hierarchy
+$tc = "no";
+try { throw new Exception("x"); } catch (Throwable $e) { $tc = $e->getMessage(); }
+check("catch Throwable", $tc, "x");
+$ec = "no";
+try { throw new RuntimeException("y"); } catch (Exception $e) { $ec = $e->getMessage(); }
+check("catch parent Exception", $ec, "y");
+
+// catchable argument errors
+function req2($a, $b) { return $a; }
+$ac = "no";
+try { req2(a: 1); } catch (ArgumentCountError $e) { $ac = "yes"; }
+check("missing arg catchable", $ac, "yes");
+$nb = "no";
+try { strlen(s: "abc"); } catch (Error $e) { $nb = "yes"; }
+check("named builtin catchable", $nb, "yes");
+
+// closure named args (audit fix)
+$cl = function($x, $y = 2) { return $x + $y; };
+check("closure named args", $cl(y: 5, x: 1), 6);
+$af = fn($a, $b = 1) => $a + $b;
+check("arrow named args", $af(b: 9, a: 1), 10);
+
+// nullsafe chain propagation
+class N { public $b = null; }
+$n = new N();
+$null = null;
+check("nullsafe chain prop null", $null?->a->b, null);
+check("nullsafe chain after null member", $n?->b->c, null);
+
+// 5B fixes
+check("intval prefix", intval("12abc"), 12);
+check("intval neg prefix", intval("  -42x"), -42);
+check("chunk_split empty", chunk_split("", 2, "-"), "");
+$r = range('a', 'c');
+check("range chars", implode(",", $r), "a,b,c");
+$out = [];
+$inp = ["a" => 1, "b" => 2];
+array_walk($inp, function($v, $k) { global $out; $out[] = $k . ":" . $v; });
+check("array_walk key", implode(";", $out), "a:1;b:2");
+$out2 = [];
+array_walk([1], function($v, $k, $u) { global $out2; $out2[] = $u; }, "X");
+check("array_walk userdata", $out2[0], "X");
+check("filter const email ok", filter_var("a@b.com", FILTER_VALIDATE_EMAIL), "a@b.com");
+check("filter const email bad", filter_var("nope", FILTER_VALIDATE_EMAIL), false);
+
+// preg_last_error minimal state
+$okm = preg_match('/a/', 'a');
+check("preg ok code", preg_last_error(), 0);
+$badm = @preg_match('[', 'x');
+check("preg bad sets error", preg_last_error(), 1);
+
+// json_encode on already-valid UTF-8 roundtrip
+$okje = json_encode("ok");
+check("json_encode ok string", $okje, '"ok"');
+check("json_last_error after encode ok", json_last_error(), 0);
+
+// parse_ini_string comments/arrays
+$ini = parse_ini_string("a=1 ; comment\nb=\"x;y\"\nc[]=1\nc[]=2\n[sec]\nd=true");
+check("ini comment stripped", $ini["a"], 1);
+check("ini quoted semicolon", $ini["b"], "x;y");
+$ca = $ini["c"];
+check("ini array first", $ca[0], 1);
+check("ini array second", $ca[1], 2);
+$sec = $ini["sec"];
+check("ini section bool", $sec["d"], true);
+
+// magic const in interpolation
+$lineInterp = "L=${__LINE__}";
+check("magic const interp not var error", str_contains($lineInterp, "L="), true);
+
+// session_destroy clears $_SESSION
+session_start();
+$_SESSION["x"] = 1;
+session_destroy();
+$sx = $_SESSION["x"] ?? "none";
+check("session_destroy clears session", $sx, "none");
+
+if ($fail === 0) { echo "ALL PASS\n"; } else { echo "$fail FAILED\n"; }

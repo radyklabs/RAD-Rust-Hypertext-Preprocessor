@@ -5476,9 +5476,10 @@ impl Interpreter {
                     _ => return Err("[Runtime Error] Target unset array tidak valid".to_string()),
                 };
 
-                let Some(mut root_val) = self.current_scope().get(&root_name).cloned() else {
+                let mut root_val = self.get_var(&root_name).unwrap_or(Value::Null);
+                if matches!(root_val, Value::Null) && self.get_var(&root_name).is_err() {
                     return Ok(());
-                };
+                }
 
                 Self::remove_nested_index(&mut root_val, &indices)?;
                 self.set_var(&root_name, root_val);
@@ -5600,10 +5601,8 @@ impl Interpreter {
                 match root {
                     Expr::Variable(name) => {
                         let mut root_val = self
-                            .current_scope()
-                            .get(name)
-                            .cloned()
-                            .unwrap_or_else(|| Value::Array(RadrArray::new()));
+                            .get_var(name)
+                            .unwrap_or_else(|_| Value::Array(RadrArray::new()));
 
                         Self::write_nested_index(&mut root_val, &indices, value)?;
                         self.set_var(name, root_val);
