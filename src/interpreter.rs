@@ -4172,18 +4172,21 @@ impl Interpreter {
             // --- Filesystem & Output ---
             "is_uploaded_file" => {
                 let p = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
-                let rp = self.resolve_relative_path(&p);
-                // minimal: accept files in temp dir created by rshp upload
-                let ok = rp.exists() && p.contains("rshp_upload_");
-                Ok(Some(Value::Bool(ok)))
+                let rp = std::path::PathBuf::from(&p);
+                let name_ok = rp.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rshp_upload_"));
+                let dir_ok = rp.parent().is_some_and(|d| d == std::env::temp_dir());
+                Ok(Some(Value::Bool(rp.is_file() && name_ok && dir_ok)))
             }
             "move_uploaded_file" => {
                 let from = args.first().map(|v| v.to_radr_string()).unwrap_or_default();
                 let to = args.get(1).map(|v| v.to_radr_string()).unwrap_or_default();
-                if !from.contains("rshp_upload_") { return Ok(Some(Value::Bool(false))); }
+                let from_p = std::path::PathBuf::from(&from);
+                let name_ok = from_p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rshp_upload_"));
+                let dir_ok = from_p.parent().is_some_and(|d| d == std::env::temp_dir());
+                if !from_p.is_file() || !name_ok || !dir_ok { return Ok(Some(Value::Bool(false))); }
                 let rp_to = self.resolve_relative_path(&to);
                 if let Some(parent) = rp_to.parent() { let _ = std::fs::create_dir_all(parent); }
-                match std::fs::rename(&from, &rp_to).or_else(|_| { std::fs::copy(&from, &rp_to).map(|_| { let _ = std::fs::remove_file(&from); }) }) {
+                match std::fs::rename(&from_p, &rp_to).or_else(|_| { std::fs::copy(&from_p, &rp_to).map(|_| { let _ = std::fs::remove_file(&from_p); }) }) {
                     Ok(_) => Ok(Some(Value::Bool(true))),
                     Err(_) => Ok(Some(Value::Bool(false))),
                 }
